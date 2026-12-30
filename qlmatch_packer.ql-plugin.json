@@ -1,9 +1,9 @@
 {
   "label": "QLMatch Packer",
-  "description": "Builds a .qlmatch pack and its .replay.json.gz when the engine finishes a match's demos, by running the qlmatch-packer addon's pack.mjs. Needs the qlmatch-packer addon and the minqlxtended fork with native demo capture, sv_demoRecord 1 and sv_demoCut 1.",
+  "description": "Builds a .qlmatch pack and its .replay.json.gz when a match's demos are ready, by running the qlmatch-packer addon's pack.mjs. Needs the qlmatch-packer addon, sv_demoRecord 1, and either the stock match_demos plugin on upstream minqlxtended v1.1.1, or the minqlxtended fork with sv_demoCut 1.",
   "cvars": [
     { "cvar": "qlx_qlmatchNameTemplate", "label": ".qlmatch name template", "description": "Filename template for the finished .qlmatch (no extension). Placeholders: {match_id} {date} {time} {map} {gametype} {players} {pov_players} {total_players} {red_count} {blue_count} {red_players} {blue_players} {teams}. Empty = {match_id}_{map}. Values are sanitized for filenames; if the rendered name has no match stamp and already exists, _{match_id} is appended instead of overwriting.", "type": "string", "default": "" },
-    { "cvar": "qlx_qlmatchPackerPath", "label": "Packer script path", "description": "Path to the external qlmatch-packer entrypoint on the game host. When missing (or node is not installed), no .qlmatch is built for that match - only the cut .dm_91 files remain.", "type": "string", "default": "/home/ql/qlmatch-packer/pack.mjs" }
+    { "cvar": "qlx_qlmatchPackerPath", "label": "Packer script path", "description": "Path to the external qlmatch-packer entrypoint on the game host. When it is missing, qlmatch-packer/pack.mjs next to the plugin is used. When that is missing too (or node is not installed), no .qlmatch is built for that match - only the cut .dm_91 files remain.", "type": "string", "default": "/home/ql/qlmatch-packer/pack.mjs" }
   ],
   "depends_on": ["qlmatch_packer_cmd.py"]
 }

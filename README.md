@@ -71,7 +71,7 @@ python check_manifest_hashes.py
 | `tournament_match_notice.py` | Yes - when both players of a `ready` or `live` match of the tournament site are on the server, says so in chat and in the centre of the screen, only in warmup and once per map (a pair complete during a game is announced when the server is back in warmup). Needs `qlx_matchNoticeEnabled 1`, `qlx_matchNoticeUrl` (site base URL) and `qlx_matchNoticeToken` (site service token, scope `game:read`; it asks `GET /api/integrations/game-match`). The hooks only set flags; a worker thread asks the site every 2 s at most and only after the players changed or a new game began (3 s timeout, 60 s cache); only the two output calls and the warmup check run in the game frame. A failed request is logged once a minute and skips the notice |
 | `match_restore_util.py` | No - helper for `match_restore.py`, downloaded with it |
 | `match_restore.py` + `restore/` | Yes - downloads as one entry |
-| `qlmatch_packer.py` | Yes - launches the `qlmatch-packer` addon's `pack.mjs` when the engine finishes a match's demos; **required** for automatic `.qlmatch` (without it only raw `.dm_91` remain). Downloads with its helper `qlmatch_packer_cmd.py` (not a plugin) |
+| `qlmatch_packer.py` | Yes - launches the `qlmatch-packer` addon's `pack.mjs` when a match's demos are ready (stock `match_demos` on upstream v1.1.1, or our fork's engine); **required** for automatic `.qlmatch` (without it only raw `.dm_91` remain). Downloads with its helper `qlmatch_packer_cmd.py` (not a plugin) |
 | `demo_stream_resync_hold.py` | Yes - after the engine forces a full snapshot for a live-streamed player (relay reconnect, lost blocks, keyframe), keeps forcing one per server frame until the client acknowledges it (at most `qlx_demoStreamResyncHoldMaxFrames`, default 8; at most `qlx_demoStreamResyncHoldPerFrame` holds at once, default 2). **Off by default** (`qlx_demoStreamResyncHold 0`): measured on a duel server only, not yet on a populated server or in team modes; set it to 1 to enable. With `sv_demoStreamKeyframeSec 0` there are no keyframe holds, but a relay reconnect and lost blocks are still repaired, the first player after a reconnect included. `qlx !resynchold` prints the counters, `qlx !resynchold log` the last holds. Needs the fork's live demo stream |
 
 | `item_roulette.py` | Yes - a fun mode: every pickup is a coin flip (`qlx_itemRouletteTakeChance`, default 50 %) between what the item always gives and a "take": armor, health and ammo go down by a configured amount (`qlx_itemRouletteArmor`, `qlx_itemRouletteHealth`, `qlx_itemRouletteAmmo`, e.g. `ra=*/66`, `lg=*/66`), a weapon is lost (or not given), a powerup is not given and the player is cursed for its duration instead: a cursed quad deals weaker damage, a cursed battle suit takes more, a cursed invisibility draws a talk balloon over the head, a cursed regeneration drains health, haste is just denied (`qlx_itemRoulettePowerups`). **Off by default** (`qlx_itemRouletteEnabled 0`), can be switched at any time. The engine's pickup is never blocked: the plugin remembers the player's state on `item_touch` and rewrites the result on `item_pickup`. Damage is corrected after the fact (the engine raises `damage` after applying it), so a hit that killed stays a kill and the battle suit curse never finishes a player |
@@ -144,10 +144,14 @@ These three only need the generic `minqlxtended` runtime, not the
 `alexeytihomirov/minqlxtended` fork specifically - nothing here touches the
 fork's native demo capture.
 
-Native per-match demo capture (`sv_demoRecord`/`sv_demoCut`) is the engine's
-own feature on that fork. `qlmatch_packer.py` (formerly `demo_native_autorecord.py`,
-which hosts may still carry) only reacts to the engine's `demo_match_finalized`
-event and launches `pack.mjs` from the `qlmatch-packer` addon. When migrating a
+`qlmatch_packer.py` (formerly `demo_native_autorecord.py`, which hosts may still
+carry) launches `pack.mjs` from the `qlmatch-packer` addon when a match's demos
+are ready. It works with either source of demos: upstream minqlxtended v1.1.1
+with the stock `match_demos.py` of the same version (`sv_demoRecord 1`, event
+`match_demos_finalized`), or our fork's engine (`sv_demoRecord 1`,
+`sv_demoCut 1`, event `demo_match_finalized`). A match both report is packed
+once. `match_demos.py` from the current minqlxtended-plugins master does not
+load on v1.1.1. When migrating a
 host, replace `demo_native_autorecord` with `qlmatch_packer` in `qlx_plugins`
 (never both: the packer would run twice). Shipping the files off the host is the
 `file-forwarder` addon. A compat shim resolving a bare

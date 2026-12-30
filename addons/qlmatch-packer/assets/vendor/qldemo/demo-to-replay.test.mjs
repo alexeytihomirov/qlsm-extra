@@ -4,6 +4,7 @@ import { ET_ITEM, ET_PLAYER, MAX_CLIENTS } from "./constants.js";
 import { createPlayerState } from "./delta.js";
 import { createEntityState, TR_INTERPOLATE, TR_STATIONARY } from "./entity-state.js";
 import { demoToReplay } from "./demo-to-replay.js";
+import { liveClientNumFromParser } from "./identity.js";
 
 // EV_ITEM_PICKUP=15 with one toggle-bit (bit 8) set, matching how the real
 // wire delta looks (see entity-events.js's ES_EVENT_BITS=0x300 comment).
@@ -430,4 +431,84 @@ test("positions rows carry the entity's pitch next to yaw", () => {
   const row = positions[0].players.find((p) => p.clientNum === 1);
   assert.equal(row.yaw, -88.4);
   assert.equal(row.pitch, 20.5);
+});
+
+test("a weapon dropped next to its own map spot is taken as a drop, the map item keeps its respawn", () => {
+  // Real v1.1.1 recording: the map LG was taken, then a player died next to
+  // its spot and the killer took the dropped LG - reported as the map LG
+  // taken again, which moved its respawn by 2.4 s.
+  const PICKUP = { event: EV_ITEM_PICKUP_RAW, eventParm: WEAPON_ROCKETLAUNCHER_INDEX };
+  const rocket = (x) => ({ ...itemEntity({ x, y: 0, z: 0, modelindex: WEAPON_ROCKETLAUNCHER_INDEX }), number: 200 });
+  const dropped = { ...itemEntity({ x: 45, y: 0, z: 40, trType: TR_INTERPOLATE, modelindex: WEAPON_ROCKETLAUNCHER_INDEX }), number: 300, modelindex2: 1 };
+  const other = (over = {}) => otherPlayerEntity({ clientNum: 1, x: 40, y: 0, z: 0, ...over });
+  const replay = demoToReplay(
+    fakeParser([
+      { serverTime: 100000, playerState: null, entities: [rocket(0), other()], changedEntities: [] },
+      { serverTime: 100025, playerState: null, entities: [other(PICKUP)], changedEntities: [] },
+      { serverTime: 102000, playerState: null, entities: [other(PICKUP), dropped], changedEntities: [] },
+      { serverTime: 102025, playerState: null, entities: [other({ ...PICKUP, event: EV_ITEM_PICKUP_RAW ^ 0x300 })], changedEntities: [] },
+    ]),
+    { mapTable: [{ classname: "weapon_rocketlauncher", x: 0, y: 0, z: 0 }] },
+  );
+  const taken = replay.events.filter((e) => e.event === "pickup" && e.action === "pickup");
+  assert.deepEqual(taken.map((e) => [e.game_time_ms, e.item, e.x]), [
+    [25, "weapon_rocketlauncher", 0],
+    [2025, "weapon_rocketlauncher", 45],
+  ]);
+});
+
+test("a POV that joins from the spectators, or leaves to them, is a player only while playing", () => {
+  // Real v1.1.1 FFA recording: a player joined 26 s into the match, and the
+  // chase-cam playerState before that was reported as the player, alive.
+  const at = (serverTime, clientNum, x, health) => {
+    const ps = ownPlayerState({ x, y: 0, z: 0 });
+    ps.clientNum = clientNum;
+    ps.stats[0] = health;
+    return { serverTime, playerState: ps, entities: [], changedEntities: [] };
+  };
+  const parser = {
+    ...fakeParser([at(100000, 1, 500, 170), at(100500, 0, 900, 0), at(101000, 0, 10, 100), at(101500, 0, 20, 90), at(102000, 1, 700, 60)]),
+    clientChanges: [
+      { snapIndex: 0, clientNum: 0, row: { n: "A", t: "3" } },
+      { snapIndex: 0, clientNum: 1, row: { n: "B", t: "0" } },
+      { snapIndex: 2, clientNum: 0, row: { n: "A", t: "0" } },
+      { snapIndex: 4, clientNum: 0, row: { n: "A", t: "3" } },
+    ],
+  };
+  parser.gamestate = { clientNum: 0, players: { 1: { n: "B", t: "0" } }, spectators: { 0: { n: "A", t: "3" } } };
+  const replay = demoToReplay(parser, { mapTable: null });
+  const seen = replay.events.filter((e) => e.event === "positions")
+    .map((e) => [e.game_time_ms, ...e.players.map((p) => `${p.clientNum}@${p.x}`)]);
+  assert.deepEqual(seen, [[0, "1@500"], [1000, "0@10"], [1500, "0@20"], [2000, "1@700"]]);
+  assert.deepEqual(replay.meta.roster.map((r) => r.name), ["A", "B"]);
+  assert.equal(liveClientNumFromParser(parser), 0);
+});
+
+test("another player's entity (TR_INTERPOLATE, trTime 0) is placed at its base, not extrapolated", () => {
+  // Real FFA recording: with a small velocity the extrapolated spot stayed
+  // inside the world limits and the bot was reported thousands of units away.
+  const ent = otherPlayerEntity({ clientNum: 1, x: 292, y: -342, z: 88 });
+  ent.pos.trType = 1; // the wire value
+  ent.pos.trDelta = [0, -155, 0];
+  const replay = demoToReplay(
+    fakeParser([{ serverTime: 45675, playerState: null, entities: [ent], changedEntities: [] }]),
+    { mapTable: null },
+  );
+  const [row] = replay.events.find((e) => e.event === "positions").players;
+  assert.deepEqual([row.x, row.y, row.z, row.vx, row.vy], [292, -342, 88, 0, -155]);
+});
+
+test("a spectator switching to another player does not turn the items left behind into pickups", () => {
+  const follow = (serverTime, clientNum, x, entities) => {
+    const ps = ownPlayerState({ x, y: 0, z: 0 });
+    ps.clientNum = clientNum;
+    ps.stats[0] = 100;
+    return { serverTime, playerState: ps, entities, changedEntities: [] };
+  };
+  const armor = itemEntity({ x: 10, y: 0, z: 0 });
+  const other = otherPlayerEntity({ clientNum: 0, x: 20, y: 0, z: 0 });
+  const parser = fakeParser([follow(100000, 0, 20, [armor]), follow(100025, 1, 900, [other]), follow(100050, 1, 900, [other])]);
+  parser.gamestate = { clientNum: 5, players: { 0: { n: "A" }, 1: { n: "B" } }, spectators: { 5: { n: "S", t: "3" } } };
+  const replay = demoToReplay(parser, { mapTable: null });
+  assert.equal(replay.events.filter((e) => e.event === "pickup").length, 0);
 });

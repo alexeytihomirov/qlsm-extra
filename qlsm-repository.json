@@ -20,9 +20,9 @@
         "restore/codec.py": "2426f2c059b3abf498edfacccc2f6bfbd80521ea4769ee65bf3c4d9aaeb3bb65",
         "restore/draft.py": "526d789ebcd2cb541bc944ec3375a601aac5657102d77e7a06e7beee9ab98f9d",
         "restore/items.py": "74c275f04c61641200dc853f3b27cfb0cb27d2122e3dfc92f43e87c406fd677d",
-        "restore/qlmatch.py": "2375bf80745b79d0e85d9ccb0ca5e93699452df5e9fe602bfa8f4f1e66039192"
+        "restore/qlmatch.py": "f6146485fe5571c893f65f4f895e0138a884989aba3731aff092e33c589153cd"
       },
-      "sha256": "8df2d66b0881d9deb89201ba3d504fe4ea70e2f944d7c79e913672fca7c4ee9a"
+      "sha256": "d020655b87d97f4b71df9230c88e8b56f42b4bd11fca79f6792d46ed94dc4432"
     },
     {
       "filename": "match_restore_util.py",
@@ -74,11 +74,11 @@
       "filename": "qlmatch_packer.py",
       "runtime": "minqlxtended",
       "label": "QLMatch Packer",
-      "description": "Builds a .qlmatch pack and its .replay.json.gz when the engine finishes a match's demos, by running the qlmatch-packer addon's pack.mjs. Needs the qlmatch-packer addon and the minqlxtended fork with native demo capture, sv_demoRecord 1 and sv_demoCut 1.",
+      "description": "Builds a .qlmatch pack and its .replay.json.gz when a match's demos are ready, by running the qlmatch-packer addon's pack.mjs. Needs the qlmatch-packer addon, sv_demoRecord 1, and either the stock match_demos plugin on upstream minqlxtended v1.1.1, or the minqlxtended fork with sv_demoCut 1.",
       "depends_on": [
         "qlmatch_packer_cmd.py"
       ],
-      "sha256": "db752b7db7ff484f4022128f1c055db241b433d3299d7bdc51d396f3ab015e97"
+      "sha256": "83e616763bdb37b066f4a98eb91335a9d2280d4794229e8262ad6654b210cb39"
     },
     {
       "filename": "qlmatch_packer_cmd.py",
@@ -238,10 +238,10 @@
     {
       "id": "qlmatch-packer",
       "zip": "packages/qlmatch-packer.zip",
-      "sha256": "e9e4031233f05c8ed747ed7bd973ce3b288f59cdc842fb5f591ba87af9962096",
-      "version": "1.4.0",
+      "sha256": "23bcc569b52933b38e6a1f4c614a12db8ecae2f828df5711ba00f7515ef5fdd7",
+      "version": "1.5.0",
       "label": "Qlmatch Packer",
-      "description": "Installs the qlmatch packer and Node.js 22 on every game host at host setup and Update Plugins, and shows and rebuilds .qlmatch packs and replay files on the Demos screen. The qlmatch_packer plugin runs the packer when the engine finishes a match's demos; needs the demo-management addon."
+      "description": "Installs the qlmatch packer and Node.js 22 on every game host at host setup and Update Plugins, and shows and rebuilds .qlmatch packs and replay files on the Demos screen. The qlmatch_packer plugin runs the packer when a match's demos are ready; needs the demo-management addon."
     },
     {
       "id": "runtime-source",

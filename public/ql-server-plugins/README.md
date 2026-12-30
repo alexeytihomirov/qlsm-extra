@@ -7,6 +7,11 @@ Plugins for running Quake Live tournaments on your own dedicated server.
 | [match_restore](docs/match-restore.md) | Saves a running match (players, weapons, items, match clock) and puts it back later, after a crash, a lost connection or a wrong map change. |
 | [chat_rcon](docs/chat-rcon.md) | `!rcon <command>` from chat with two levels: referees get a short list of match commands, admins get everything except a list of dangerous ones. |
 
+Optional, in a zip of its own: [restore from server recordings](docs/recordings.md).
+The server records the match, and `!restore match` puts it back to any second of
+it. Tested only in duel and free for all; bots are not recorded; demos recorded
+by players on their own computers do not work.
+
 ## Requirements
 
 - A Quake Live dedicated server on 64-bit Linux with
@@ -66,7 +71,8 @@ Commands also work in the server console, without a player: `qlx !restore export
 ## Updating
 
 Unpack the new zip over the old files the same way, including the `restore`
-folder, and restart the server. Your saved matches in `data/checkpoints` are not
+folder, and restart the server. If you use the recordings part, update both zips
+together. Your saved matches in `data/checkpoints` are not
 touched.
 
 ## Source and licence

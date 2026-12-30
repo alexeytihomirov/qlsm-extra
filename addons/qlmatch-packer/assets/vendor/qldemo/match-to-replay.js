@@ -1,9 +1,7 @@
 // Merges N per-POV .dm_91 demos from one .qlmatch pack into a single
 // deduplicated replay-v2 feed ({ meta, events }), the same schema
 // demoToReplay() produces for a single demo. Consumed identically downstream
-// by replayForOverlay()/archiveFromDemoReplay() - see
-// docs/superpowers/specs/2026-08-29-qlmatch-unified-replay-feed-research.md
-// for why this merges at the replay-event level (reusing demoToReplay's own
+// by replayForOverlay()/archiveFromDemoReplay(). It merges at the replay-event level (reusing demoToReplay's own
 // per-POV vitals/item-tracker/LG-beam logic, which already can't be shared
 // meaningfully across POVs) instead of UDT-merging the raw .dm_91 files
 // (rejected: no cross-POV vitals, "corpses win" over live players, item
@@ -11,12 +9,13 @@
 
 import { QLDemoParser } from "./demo-parser.js?v=20260901d";
 import { demoToReplay } from "./demo-to-replay.js?v=20260917a";
+import { serverTimeAt } from "./demo-match-clock.js?v=20260712b";
 import { liveClientNumFromParser, liveSnapRange } from "./identity.js?v=20260829a";
 import { itemFamilyKey, loadMapPickupTable, normalizeMapKey } from "./map-item-resolve.js?v=20260901d";
 import { unpackQlMatch } from "./qlmatch-pack.js?v=20260829a";
 
 /** Bump when the merge algorithm changes so a stale sidecar can be detected and regenerated. */
-export const MATCH_REPLAY_GENERATOR_VERSION = 13;
+export const MATCH_REPLAY_GENERATOR_VERSION = 14;
 
 // All POVs of one match sit on the same 25 ms server snapshot grid (sv_fps
 // 40) - see research doc section 4.
@@ -34,7 +33,7 @@ const PICKUP_MATCH_DIST = 128;
 const IMPACT_WINDOW_MS = 60;
 // An exploded missile stays visible for 300 ms (EVENT_VALID_MSEC), and a POV
 // that only gets it into view late reports the same explosion up to that much
-// later than the others (seen on the game-249 pack).
+// later than the others (seen on a real pack).
 const EXPLOSION_WINDOW_MS = 325;
 // Impact/beam positions differ slightly per POV (aim-synthesized LG beam,
 // extrapolated entity position) - round to a coarse grid before keying so
@@ -72,7 +71,7 @@ export async function parsePovsFromQlMatch(bytesLike) {
     const clientNum = liveClientNumFromParser(parser);
     // The pack's .dm_91 bytes can still carry a leftover-occupant prefix even
     // when the manifest/index metadata itself was already trimmed (seen on
-    // the real 8-POV OVERKILL sample: 5 of 8 POVs have a raw first snapshot
+    // a real 8-POV pack: 5 of 8 POVs have a raw first snapshot
     // *after* their raw last snapshot - a previous recorder-slot occupant).
     // parser.snapshots[0].serverTime is not safe to use as this POV's
     // recording start; liveSnapRange's reset-aware first live snapshot is.
@@ -154,11 +153,25 @@ export async function matchBufferToReplaySequential(bytesLike, options = {}) {
 // Core merge: povReplays = [{ clientNum, replay: <demoToReplay() output> }]
 // ---------------------------------------------------------------------------
 
+/**
+ * Shared match clock: the median fight start of the POVs that saw the most
+ * pauses. A POV that joined late or left early knows only part of them.
+ */
+function mergeClock(valid) {
+  const pausesOf = (p) => p.replay.meta.clock_pauses || [];
+  const most = Math.max(...valid.map((p) => pausesOf(p).length));
+  const full = valid.filter((p) => pausesOf(p).length === most);
+  const fightStartMs = median(full.map((p) => p.replay.meta.match_start_server_time)) ?? 0;
+  const source = full.find((p) => p.replay.meta.match_start_server_time === fightStartMs) ?? full[0];
+  return { fightStartMs, pauses: pausesOf(source) };
+}
+
 export function mergeReplays(povReplays) {
   const valid = (povReplays || []).filter((p) => p?.replay?.meta && p.replay.events);
   if (!valid.length) throw new Error("mergeReplays: no usable POV replays");
 
-  const mergedFightStartMs = median(valid.map((p) => p.replay.meta.match_start_server_time)) ?? 0;
+  const clock = mergeClock(valid);
+  const mergedFightStartMs = clock.fightStartMs;
   // Prefer each POV's reset-aware live-window start (liveFirstServerTime, set
   // by parsePovsFromQlMatch via identity.js's liveSnapRange) over
   // demoToReplay's own recording_start_server_time, which is just
@@ -178,7 +191,10 @@ export function mergeReplays(povReplays) {
   // robust to a POV whose fight-start detection landed one snapshot off.
   for (const p of valid) {
     const povFightStart = p.replay.meta.match_start_server_time;
-    p.offsetMs = Number.isFinite(povFightStart) ? povFightStart - mergedFightStartMs : 0;
+    // A POV that joined after a pause only ever saw the start time the engine
+    // moved to at that unpause: its clock is already the shared one.
+    const joinedAfterPause = clock.pauses.some((q) => q.resumedStartMs === povFightStart);
+    p.offsetMs = Number.isFinite(povFightStart) && !joinedAfterPause ? povFightStart - mergedFightStartMs : 0;
   }
 
   const map = valid[0].replay.meta.map_name;
@@ -201,8 +217,10 @@ export function mergeReplays(povReplays) {
 
   // t is the merged-feed "wall clock": 0 at the earliest POV's recording
   // start, same relationship demoToReplay() uses per-POV (t = game_time_ms +
-  // countdownLeadMs), just anchored to the merged clock instead of one file's.
-  for (const ev of events) ev.t = ev.game_time_ms + mergedCountdownLeadMs;
+  // countdownLeadMs plus the pauses so far), just anchored to the merged clock
+  // instead of one file's.
+  const wallAt = (gameTimeMs) => serverTimeAt(clock, gameTimeMs) - mergedFightStartMs + mergedCountdownLeadMs;
+  for (const ev of events) ev.t = wallAt(ev.game_time_ms);
   events.sort((a, b) => a.game_time_ms - b.game_time_ms || eventTypeRank(a.event) - eventTypeRank(b.event));
 
   const maxGameTimeMs = events.length ? Math.max(...events.map((e) => e.game_time_ms)) : 0;
@@ -224,9 +242,10 @@ export function mergeReplays(povReplays) {
       roster,
       snapshot_count: valid.reduce((n, p) => n + (p.replay.meta.snapshot_count || 0), 0),
       match_start_server_time: mergedFightStartMs,
+      clock_pauses: clock.pauses,
       recording_start_server_time: mergedRecordingStartMs,
       countdown_lead_ms: mergedCountdownLeadMs,
-      duration_wall_ms: maxGameTimeMs + mergedCountdownLeadMs,
+      duration_wall_ms: wallAt(maxGameTimeMs),
       score_updates: deriveScoreUpdatesFromDeaths(deaths.events, roster),
       player_count: roster.length,
       projectile_frames: projectiles.frames,

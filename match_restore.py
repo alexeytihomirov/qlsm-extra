@@ -1832,6 +1832,8 @@ class match_restore(minqlx.Plugin):
         if warning:
             self._reply(player, channel, warning)
 
+        # After canonicalize(), which drops s:1 rows, and after the item count above.
+        cp["items"].extend(self._hidden_items_to_show(doc["items"]))
         ok, detail = self._apply_checkpoint(
             player, cp, slot_remap=dict(self._restore_slot_remap)
         )
@@ -2496,6 +2498,30 @@ class match_restore(minqlx.Plugin):
                 pass
             items.append(row)
         return items
+
+    def _hidden_items_to_show(self, pending_rows):
+        """s:1 rows for map items hidden on the server right now that the
+        recording has as available. build_checkpoint_doc() lists only the taken
+        ones, so without these an item taken here (or hidden by the previous
+        restore) would stay away at a moment when it was lying on the map."""
+        known = {row.get("eid") for row in pending_rows}
+        rows = []
+        for alias, meta in self._map_spawns_table().items():
+            try:
+                table_id = int(meta["entity_id"])
+                x, y, z = float(meta["x"]), float(meta["y"]), float(meta["z"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if table_id in known:
+                continue
+            known.add(table_id)
+            runtime_eid = int(self._call_find_map_item_entity(
+                x, y, z, ITEM_RUNTIME_SCAN_RADIUS, bg_index=self._bg_index_for(meta.get("classname"))
+            ) or 0)
+            state = self._get_item_state(runtime_eid) if runtime_eid > 0 else None
+            if state and int(state[0]) and int(state[2]) & _EF_NODRAW:
+                rows.append({"k": alias, "s": 1, "eid": table_id})
+        return rows
 
     def _export_item_row(self, alias, meta, now_ms):
         if match_restore_items is not None:

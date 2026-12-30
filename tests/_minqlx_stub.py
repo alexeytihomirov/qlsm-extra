@@ -19,6 +19,7 @@ def _noop(*_args, **_kwargs):
 def minqlx_stub() -> types.ModuleType:
     stub = types.ModuleType("minqlxtended")
     stub.Plugin = object
+    stub.EventDispatcher = object
     stub.Priority = SimpleNamespace(HIGHEST=0, HIGH=1, NORMAL=2, LOW=3, LOWEST=4)
     stub.Return = SimpleNamespace(NONE=0, STOP=1, STOP_EVENT=2, STOP_ALL=3, USAGE=4)
     stub.thread = _identity

@@ -1,23 +1,16 @@
-# qlmatch_packer.py - launches the external qlmatch-packer when the engine
-# finishes a match's demos. (Formerly demo_native_autorecord.py; it records
-# nothing, so the name was misleading.)
+# qlmatch_packer.py - launches the external qlmatch-packer when a match's demos
+# are ready.
 #
-# The minqlxtended fork records and cuts match demos on its own:
-# sv_demoRecord 1 records every client, sv_demoCut 1 turns on the match
-# machinery (game_events.c detects countdown/start/end in C, demo_match.c
-# arms, cuts and match-names the files). No plugin arms anything.
+# Recording and cutting is done elsewhere, by one of:
+#   - the stock match_demos plugin on upstream minqlxtended (v1.1.1 and later,
+#     sv_demoRecord 1). It raises match_demos_finalized(match_id, paths);
+#   - the minqlxtended fork's engine (sv_demoRecord 1, sv_demoCut 1). It raises
+#     demo_match_finalized(match_id).
 #
-# What is left for Python is the one thing that is not the engine's
-# business: packaging. When every file of a match has reached final form
-# (cut + indexed), the engine fires demo_match_finalized(match_id), and
-# this plugin launches the external qlmatch-packer (addons/qlmatch-packer/
-# assets/, deployed to /home/ql/qlmatch-packer/ by that addon's own
-# host.payload_sync hook) as a SEPARATE process: it parses the POVs, builds
-# the .qlmatch zip and the .replay.json.gz sidecar and renders the filename
-# template, keeping all of that out of the QLDS process. The packer derives
-# map/gametype/rosters from the demos themselves, so this plugin passes only
-# the match_id and the demo dir. Shipping the files off the host is the
-# file-forwarder addon's job, not this plugin's.
+# This plugin runs pack.mjs as a SEPARATE process: it parses the POVs, builds
+# the .qlmatch zip and the .replay.json.gz that `!restore match` reads, and
+# renders the filename template. The packer takes map, gametype and rosters
+# from the demos themselves, so it gets only the match_id and the demo dir.
 #
 # When the packer or node is missing on the host, this plugin logs a
 # warning and leaves the match's cut .dm_91 files as-is.
@@ -27,10 +20,15 @@
 #                                       (placeholders: see qlmatch-packer
 #                                       README; empty = {match_id}_{map})
 #   qlx_qlmatchPackerPath        "/home/ql/qlmatch-packer/pack.mjs"
+#                                     - when that file does not exist,
+#                                       qlmatch-packer/pack.mjs next to this
+#                                       plugin is used
 
 import os
 import shutil
 import subprocess
+import threading
+from collections import deque
 
 try:
     import minqlxtended as minqlx
@@ -45,6 +43,17 @@ except ImportError:
 # One packer run parses N POVs and zips them. The wait happens on the
 # @minqlx.thread worker below, never on the game thread.
 PACKER_TIMEOUT_SEC = 30 * 60
+BUNDLED_PACKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qlmatch-packer", "pack.mjs")
+
+
+class MatchDemosFinalizedDispatcher(minqlx.EventDispatcher):
+    """The event of the stock match_demos plugin, which registers it only when
+    it loads. Registered here first when we load earlier: match_demos keeps a
+    dispatcher that is already there."""
+    name = "match_demos_finalized"
+
+    def dispatch(self, match_id, paths):
+        return super().dispatch(match_id, paths)
 
 
 class qlmatch_packer(minqlx.Plugin):
@@ -52,20 +61,20 @@ class qlmatch_packer(minqlx.Plugin):
         self.set_cvar_once("qlx_qlmatchNameTemplate", "")
         self.set_cvar_once("qlx_qlmatchPackerPath", QLMATCH_PACKER_SCRIPT)
 
-        self.add_hook("demo_match_finalized", self.on_demo_match_finalized, priority=minqlx.Priority.LOWEST)
+        self._packed = deque(maxlen=64)  # match ids already handed to the packer
+        self._packed_lock = threading.Lock()
+
+        if MatchDemosFinalizedDispatcher.name not in minqlx.EVENT_DISPATCHERS:
+            minqlx.EVENT_DISPATCHERS.add_dispatcher(MatchDemosFinalizedDispatcher)
+        self.add_hook("match_demos_finalized", self.on_match_demos_finalized, priority=minqlx.Priority.LOWEST)
+        # Only the fork's engine has this one.
+        self._engine_event = "demo_match_finalized" in minqlx.EVENT_DISPATCHERS
+        if self._engine_event:
+            self.add_hook("demo_match_finalized", self.on_demo_match_finalized, priority=minqlx.Priority.LOWEST)
 
     def _demo_dir(self):
-        # Mirrors demo_match.c's own final_path construction exactly
-        # (demo_seg_build_final(): "%s/%s/...", fs_homepath, sv_demoDir or
-        # "demos") rather than hardcoding a guess - both cvars are plain
-        # engine cvars. sv_demoDir defaults to "demos" in upstream demos.c's
-        # own Cvar_Get() registration, matched here for the case a build
-        # somehow doesn't expose it.
-        #
-        # These get_cvar() reads run on the finalize thread, not the game
-        # thread. That is within the demo_match_finalized contract: a cvar is a
-        # stable process-wide string, unlike live game state (players(), Player,
-        # Entity/GameClient, client_t), which this handler must not touch.
+        # fs_homepath/sv_demoDir, as the engine builds it. Runs on the engine's
+        # finalize thread, where cvars may be read but live game state may not.
         homepath = (self.get_cvar("fs_homepath") or "").strip()
         subdir = (self.get_cvar("sv_demoDir") or "").strip() or "demos"
         if not homepath:
@@ -73,20 +82,34 @@ class qlmatch_packer(minqlx.Plugin):
             return None
         return os.path.join(homepath, subdir)
 
+    def _first_time(self, match_id):
+        with self._packed_lock:
+            if match_id in self._packed:
+                return False
+            self._packed.append(match_id)
+            return True
+
+    def on_match_demos_finalized(self, match_id, paths):
+        """match_demos has published the match. Runs on the game thread."""
+        if self._engine_event and (self.get_cvar("sv_demoCut") or "0").strip() not in ("", "0"):
+            # The engine cuts the same match itself and raises its own event.
+            return minqlx.Return.NONE
+        if paths and self._first_time(match_id):
+            self._build_package(os.path.dirname(paths[0]), match_id)
+        return minqlx.Return.NONE
+
     def on_demo_match_finalized(self, match_id):
         demo_dir = self._demo_dir()
         if not demo_dir:
             self.logger.warning(
                 "qlmatch_packer: match_id=%s finalized but demo dir "
                 "unavailable; not building a .qlmatch for it", match_id)
-            return minqlx.Return.NONE
-        self._build_package(demo_dir, match_id)
+        elif self._first_time(match_id):
+            self._build_package(demo_dir, match_id)
         return minqlx.Return.NONE
 
-    # The DemoMatchFinalizedDispatcher call site runs on the engine's finalize
-    # thread (not the game thread). It still must not block whatever is
-    # calling it, so spawning + waiting on the external packer is offloaded
-    # one more hop, via @minqlx.thread.
+    # Neither caller may wait: one is the game thread, the other the engine's
+    # finalize thread.
     @minqlx.thread
     def _build_package(self, demo_dir, match_id):
         if not self._run_external_packer(demo_dir, match_id):
@@ -105,6 +128,8 @@ class qlmatch_packer(minqlx.Plugin):
         called from the @minqlx.thread worker above, never on the game
         thread."""
         packer = (self.get_cvar("qlx_qlmatchPackerPath") or "").strip()
+        if not os.path.isfile(packer) and os.path.isfile(BUNDLED_PACKER):
+            packer = BUNDLED_PACKER
         if not packer or not os.path.isfile(packer):
             self.logger.warning(
                 "qlmatch_packer: qlmatch-packer not found at %r", packer)

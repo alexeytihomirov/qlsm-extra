@@ -104,8 +104,8 @@ the floor.
 
 Weapon keys: `g mg sg gl rl lg rg pg bfg gh ng pl cg hmg`.
 
-`!restore match` also exists in the plugin. It restores from server recordings
-and does nothing without them; recordings are not part of this package.
+`!restore match` restores from server recordings, which need an optional part:
+see [Restore from server recordings](recordings.md).
 
 ## Settings
 

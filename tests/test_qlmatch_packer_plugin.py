@@ -86,3 +86,80 @@ def test_exit_5_means_packer_never_ran(mod, tmp_path, monkeypatch):
     monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=5))
     p = _plugin(mod, {"qlx_qlmatchPackerPath": str(packer)})
     assert p._run_external_packer(str(tmp_path), "m1") is False
+
+
+# --- which event packs a match ---
+
+class _Dispatchers(dict):
+    def add_dispatcher(self, cls):
+        assert cls.name not in self
+        self[cls.name] = cls
+
+
+def _loaded(mod, monkeypatch, *engine_events, **cvars):
+    """The plugin after __init__, on a server whose core has engine_events."""
+    dispatchers = _Dispatchers((e, object()) for e in engine_events)
+    monkeypatch.setattr(mod.minqlx, "EVENT_DISPATCHERS", dispatchers)
+    hooks, packed = {}, []
+
+    def add_hook(event, handler, priority=None):
+        dispatchers[event]  # KeyError for an event nobody registered, as in minqlxtended
+        hooks[event] = handler
+
+    p = bare_instance(mod.qlmatch_packer, logger=_Logger(), get_cvar=lambda k: cvars.get(k),
+                      set_cvar_once=lambda *a: None, add_hook=add_hook,
+                      _build_package=lambda *a: packed.append(a))
+    p.__init__()
+    return p, hooks, packed
+
+
+def test_upstream_without_match_demos_loaded_yet(mod, monkeypatch):
+    _, hooks, packed = _loaded(mod, monkeypatch)
+    assert list(hooks) == ["match_demos_finalized"]
+    hooks["match_demos_finalized"]("m1", ["/srv/demos/m1_bloodrun_p0_a_1_1.dm_91"])
+    assert packed == [("/srv/demos", "m1")]
+
+
+def test_upstream_with_match_demos_loaded_first(mod, monkeypatch):
+    _, hooks, _ = _loaded(mod, monkeypatch, "match_demos_finalized")
+    assert list(hooks) == ["match_demos_finalized"]
+
+
+def test_fork_event_still_packs(mod, monkeypatch, tmp_path):
+    _, hooks, packed = _loaded(mod, monkeypatch, "demo_match_finalized", fs_homepath=str(tmp_path), sv_demoCut="1")
+    hooks["demo_match_finalized"]("m1")
+    assert packed == [(os.path.join(str(tmp_path), "demos"), "m1")]
+
+
+def test_a_match_is_packed_once(mod, monkeypatch, tmp_path):
+    _, hooks, packed = _loaded(mod, monkeypatch, "demo_match_finalized", fs_homepath=str(tmp_path), sv_demoCut="1")
+    hooks["demo_match_finalized"]("m1")
+    hooks["demo_match_finalized"]("m1")
+    # match_demos beside the fork's own cutter: same match, another id.
+    hooks["match_demos_finalized"]("m2", ["/srv/demos/m2_x.dm_91"])
+    assert len(packed) == 1
+
+
+def test_match_demos_on_the_fork_without_engine_cutting(mod, monkeypatch):
+    _, hooks, packed = _loaded(mod, monkeypatch, "demo_match_finalized", sv_demoCut="0")
+    for _ in range(2):
+        hooks["match_demos_finalized"]("m1", ["/srv/demos/m1_x.dm_91"])
+    assert packed == [("/srv/demos", "m1")]
+
+
+def test_no_published_demos_means_no_pack(mod, monkeypatch):
+    _, hooks, packed = _loaded(mod, monkeypatch)
+    hooks["match_demos_finalized"]("m1", [])
+    assert packed == []
+
+
+def test_packer_next_to_the_plugin_is_the_fallback(mod, tmp_path, monkeypatch):
+    bundled = tmp_path / "pack.mjs"
+    bundled.write_text("")
+    seen = []
+    monkeypatch.setattr(mod, "BUNDLED_PACKER", str(bundled))
+    monkeypatch.setattr(mod.shutil, "which", lambda n: "/usr/bin/node")
+    monkeypatch.setattr(mod.subprocess, "run", lambda cmd, **k: seen.append(cmd) or SimpleNamespace(returncode=0))
+    p = _plugin(mod, {"qlx_qlmatchPackerPath": "/home/ql/qlmatch-packer/pack.mjs.absent"})
+    assert p._run_external_packer(str(tmp_path), "m1") is True
+    assert seen[0][1] == str(bundled)

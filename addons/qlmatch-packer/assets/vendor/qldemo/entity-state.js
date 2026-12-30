@@ -6,12 +6,14 @@ export const ENTITY_BITS_91 = [
   24, 16, 8, GENTITYNUM_BITS, 8, 8, 0, 0, 0, 8, 0, 32, 32, 32, 0, 0, 0, 0, 32, 32, 0, 0, 0, 32, 16, 32, 1, 16, 16, 8,
 ];
 
+// Wire values, same order as Quake 3's trType_t. Checked on real v1.1.1
+// recordings: players are 1 with trTime 0, rockets 2, tossed items 5.
 export const TR_STATIONARY = 0;
-export const TR_LINEAR = 1;
-export const TR_LINEAR_STOP = 2;
-export const TR_SINE = 3;
-export const TR_GRAVITY = 4;
-export const TR_INTERPOLATE = 5;
+export const TR_INTERPOLATE = 1;
+export const TR_LINEAR = 2;
+export const TR_LINEAR_STOP = 3;
+export const TR_SINE = 4;
+export const TR_GRAVITY = 5;
 
 /** dm_91 entity flags (UDT look_up_tables EntityFlag). */
 export const EF_DEAD = 1;
@@ -318,7 +320,8 @@ export function entityOriginAt(ent, serverTimeMs) {
 }
 
 export function entityVelocity(ent) {
-  if (ent.pos.trType === TR_LINEAR || ent.pos.trType === TR_GRAVITY || ent.pos.trType === TR_LINEAR_STOP) {
+  // A player entity is TR_INTERPOLATE with its velocity in trDelta.
+  if (ent.pos.trType !== TR_STATIONARY && ent.pos.trType !== TR_SINE) {
     return [ent.pos.trDelta[0], ent.pos.trDelta[1], ent.pos.trDelta[2]];
   }
   return [0, 0, 0];
