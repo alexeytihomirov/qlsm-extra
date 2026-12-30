@@ -47,6 +47,16 @@ def _game_paused(plugin):
     return False
 
 
+def engine_paused(plugin):
+    """True/False from minqlxtended's Game.paused (level.timePauseBegin); None
+    when the runtime does not expose it or no game is up."""
+    try:
+        val = plugin.game.paused
+    except Exception:
+        return None
+    return val if isinstance(val, bool) else None
+
+
 def raw_paused(plugin):
     """Real engine/cvar signal only — bypasses the operator-intent latch.
 
@@ -77,6 +87,10 @@ def accept_console_pause(raw_ok, match_state):
 def paused_active(plugin):
     """Return True when the match should be treated as paused for restore."""
     global _PAUSE_LATCH
+    real = engine_paused(plugin)
+    if real is not None:
+        _PAUSE_LATCH = real
+        return real
     if any(
         _cvar_truthy(plugin, name) for name in ("sv_paused", "cl_paused", "g_paused")
     ) or _game_paused(plugin):

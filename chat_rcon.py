@@ -1,7 +1,5 @@
 """Chat !rcon — tiered ACL console passthrough (core always-on).
 
-See docs/superpowers/specs/2026-08-05-chat-rcon-design.md
-
 ACL helpers are inlined (not a sibling import): minqlx loads plugins as
 package submodules and flat sibling imports fail at runtime.
 """

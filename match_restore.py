@@ -1,7 +1,5 @@
 # match_restore.py — checkpoint restore (cfg draft).
 #
-# In default qlx_plugins (baseq3/server1.cfg) as of 2026-07-17.
-#
 # Checkpoint delivery is cfg-style only (client exec: !restore …; RCON: qlx restore …).
 # Cfg draft lines only (no binary blob / paste / fetch transport).
 #
@@ -9,7 +7,7 @@
 #   !restore clear|time|map|player|item|apply|verify|show — cfg-style draft
 #   !restore players [0:3 1:2|clear] — slot→client_id remap (survives clear)
 #   !restore export — current state as checkpoint JSON (summary tell, JSON to log)
-#   !restore test [bloodrun_lab_35s|bloodrun_lab_21s] — bundled lab checkpoint (JSON)
+#   !restore test <name> — data/checkpoints/<name>.json next to the plugin (JSON)
 #   Items: touch + vanilla nextthink (game clock). touch_map_item resets entity;
 #       set_item_respawn_delay only bumps nextthink (no hide/show). Legacy wall-clock
 #       show if set_item_respawn_delay missing.
@@ -158,9 +156,12 @@ PAUSE_TEXT_CMD_PERM = 5
 RESTORE_POS_FRAMES = 3
 RESTORE_POS_FRAMES_BOT = 10
 RESTORE_VEL_FRAMES = 5
-# Server frames to leave unpaused after set_position so other clients
+# Server frames to leave unpaused after the teleport so other clients
 # receive a snapshot with EF_TELEPORT_BIT before we freeze the match.
 RESTORE_SNAPSHOT_FRAMES = 2
+# Velocities and views are handed back this long before the engine resumes, so
+# their RESTORE_VEL_FRAMES are over by the time players can move.
+UNFREEZE_THAW_LEAD_MS = 200
 COORD_DECIMALS = 1
 
 WEAPON_KEYS = (
@@ -202,6 +203,9 @@ _ET_ITEM = getattr(minqlx, "ET_ITEM", 2)
 # drop and every /drop* command - and nothing the map itself placed.
 _FL_DROPPED_ITEM = getattr(minqlx, "FL_DROPPED_ITEM", 0x00001000)
 _TR_STATIONARY = getattr(minqlx, "TR_STATIONARY", 0)
+_EF_TELEPORT_BIT = getattr(minqlx, "EF_TELEPORT_BIT", 0x04)
+# bg_public.h: PMF_TIME_LAND | PMF_TIME_KNOCKBACK | PMF_TIME_WATERJUMP.
+_PMF_ALL_TIMES = 0x20 | 0x40 | 0x80
 # Raised by stock natives/views when the vm is not ready or the slot is empty.
 _ENGINE_ERR = getattr(minqlx, "EngineStateError", RuntimeError)
 
@@ -232,6 +236,7 @@ class match_restore(minqlx.Plugin):
         self._unfreeze_from_restore = False
         self._unfreeze_thaw_token = 0
         self._unfreeze_thaw_at_wall = None
+        self._unfreeze_thawed = False
         self._engine_clock_synced = False
         self._restore_clock_latch_ms = None
         self._frame_poll_error_count = 0
@@ -246,6 +251,7 @@ class match_restore(minqlx.Plugin):
         self._restore_session_active = False
         self._restore_apply_used_runtime_eids = set()
         self._restore_skip_pause_hooks = False
+        self._restore_pause_pending = False
         self._map_spawns = dict(MAP_ITEM_SPAWNS)
         self._map_spawns_loaded = set()
         self._restore_slot_remap = {}
@@ -372,11 +378,11 @@ class match_restore(minqlx.Plugin):
 
     def _ensure_lab_sparring_bot(self, cp=None):
         """Spawn duel bot only for restore test — never on map load (steals pickups)."""
-        if self.get_cvar("bot_enable", bool) is not True:
-            return False, "bot_enable 0 — set before map load"
         rows = (cp or {}).get("players") or []
         if not any(row.get("bot") for row in rows):
             return True, None
+        if self.get_cvar("bot_enable", bool) is not True:
+            return False, "bot_enable 0 — set before map load"
         for player in self.players():
             if self._is_bot_player(player):
                 return True, None
@@ -768,7 +774,7 @@ class match_restore(minqlx.Plugin):
         self._unfreeze_thaw_token += 1
         self._unfreeze_thaw_at_wall = time.time() + delay
 
-    def _note_unpause_command(self):
+    def _note_unpause_command(self, schedule=True):
         if getattr(self, "_restore_skip_pause_hooks", False):
             return
         if self._awaiting_unfreeze_after_unpause:
@@ -778,7 +784,8 @@ class match_restore(minqlx.Plugin):
         if getattr(self, "_pickup_lock_py", False):
             self._end_restore_session()
         self._begin_unpause_clock_hold()
-        self._schedule_unfreeze_thaw()
+        if schedule:
+            self._schedule_unfreeze_thaw()
 
     def _note_pause_command(self):
         if self._awaiting_unfreeze_after_unpause:
@@ -844,6 +851,10 @@ class match_restore(minqlx.Plugin):
         """Brief unpause so timer / HP / inventory HUD refresh before final pause."""
         if not self._sv_paused_active():
             return False
+        if self._engine_paused():
+            # `unpause` only starts QL's 5 s countdown, and a `pause` during it
+            # is ignored: the match would resume on its own after the restore.
+            return False
         self._restore_skip_pause_hooks = True
         try:
             minqlx.console_command("unpause")
@@ -876,6 +887,7 @@ class match_restore(minqlx.Plugin):
 
     def _begin_restore_session(self):
         self._restore_session_active = True
+        self._unfreeze_thawed = False
         self._reset_restore_runtime_cache()
         self._restore_apply_used_runtime_eids = set()
         self._restore_pending_velocities.clear()
@@ -985,6 +997,8 @@ class match_restore(minqlx.Plugin):
         kind = self._pause_command_kind(text)
         if kind is None:
             return
+        if self._engine_paused() is not None:
+            return  # _poll_engine_pause sees every pause, whoever called it
         if not self._pause_text_cmd_allowed(player):
             self.logger.info(
                 "match_restore: ignore %s text from unprivileged %s",
@@ -1017,28 +1031,74 @@ class match_restore(minqlx.Plugin):
         raw = (self.get_cvar("sv_paused") or "0").strip().lower()
         return raw not in ("0", "", "false", "off")
 
+    def _engine_paused(self):
+        return restore_util.engine_paused(self) if restore_util is not None else None
+
+    @staticmethod
+    def _unfreeze_countdown_ms():
+        """ms until a paused match resumes; None while nobody has unpaused it."""
+        try:
+            at = int(minqlx.match_state.unpause_time)
+            return at - int(minqlx.level.time) if at > 0 else None
+        except (AttributeError, TypeError, ValueError, _ENGINE_ERR):
+            return None
+
+    def _poll_engine_pause(self, paused):
+        """Pause and unpause edges read from the engine (Game.paused)."""
+        due = False
+        if paused and not self._was_paused:
+            self._unfreeze_thawed = False
+            self._note_pause_command()
+        elif paused:
+            left = self._unfreeze_countdown_ms()
+            due = left is not None and left <= UNFREEZE_THAW_LEAD_MS
+        elif not self._restore_pause_pending:
+            due = self._was_paused or self._restore_hold_until_unpause
+        if due and not self._unfreeze_thawed:
+            self._note_unpause_command(schedule=False)
+            self._finish_unpause_clock_thaw()
+            self._unfreeze_thawed = True
+        if not paused:
+            self._unfreeze_thawed = False
+            if (
+                getattr(self, "_pickup_lock_py", False)
+                and not self._restore_apply_active
+                and not self._restore_pause_pending
+            ):
+                self._end_restore_session()
+            self._track_match_clock()
+        self._was_paused = paused
+
     def _frame_poll_pause(self, *_args, **_kwargs):
         if not self._enabled():
             return minqlx.Return.NONE
         try:
+            engine = self._engine_paused()
+            if engine is not None:
+                self._poll_engine_pause(engine)
+                return minqlx.Return.NONE
             if self._awaiting_unfreeze_after_unpause:
                 thaw_at = getattr(self, "_unfreeze_thaw_at_wall", None)
                 if thaw_at is not None and time.time() >= float(thaw_at):
                     self._finish_unpause_clock_thaw()
             paused = self._sv_paused_active()
+            # The live frames between a restore and its own pause are not an
+            # unpause: no thaw timer, no session end.
+            pause_pending = self._restore_pause_pending
             if paused and not self._was_paused:
                 if not self._awaiting_unfreeze_after_unpause:
                     self._note_pause_command()
             elif self._was_paused and not paused:
                 if not getattr(self, "_restore_skip_pause_hooks", False):
                     self._note_unpause_command()
-            elif self._restore_hold_until_unpause and not paused:
+            elif self._restore_hold_until_unpause and not paused and not pause_pending:
                 if not getattr(self, "_restore_skip_pause_hooks", False):
                     self._note_unpause_command()
             if (
                 not paused
                 and getattr(self, "_pickup_lock_py", False)
                 and not self._restore_apply_active
+                and not pause_pending
             ):
                 self._end_restore_session()
             if not self._sv_paused_active():
@@ -1577,7 +1637,7 @@ class match_restore(minqlx.Plugin):
             self._reply(
                 player,
                 channel,
-                "^1restore test^7: need map ^3{}^7 (server ^3{}^7). ^2map bloodrun^7 first.".format(
+                "^1restore test^7: need map ^3{}^7 (server ^3{}^7). Change the map first.".format(
                     cp_map, map_key
                 ),
             )
@@ -1598,13 +1658,13 @@ class match_restore(minqlx.Plugin):
         ok, detail = self._apply_checkpoint(player, cp)
         if ok:
             self._reply(player, channel, "^2restore test OK^7: {}".format(detail))
-            if name.startswith("bloodrun_lab_35") or t_ms >= 30000:
+            if name.startswith("bloodrun_lab_35"):
                 self._reply(
                     player,
                     channel,
                     "^7Expect: HUD ~0:35, mega ~+7s after unfreeze, bot ^650hp^7, YA e25+e32 now.",
                 )
-            else:
+            elif name.startswith("bloodrun_lab_"):
                 self._reply(
                     player,
                     channel,
@@ -4168,6 +4228,7 @@ class match_restore(minqlx.Plugin):
             ]
             if not planned:
                 return False, "no state fields"
+            bit_before = self._teleport_bit(target)
             if not self._apply_player_vitals(target, payload):
                 return False, "vitals failed"
             client_id = int(target.id)
@@ -4178,6 +4239,7 @@ class match_restore(minqlx.Plugin):
                     else RESTORE_POS_FRAMES
                 )
                 self._teleport_player(target, x, y, z, frames=pos_frames)
+                self._ensure_teleport_bit_changed(target, bit_before)
             if pitch is not None and yaw is not None:
                 # Also here, not only in the kinematics phase: that phase is
                 # skipped when the pause cannot start (warmup). Not remembered
@@ -4260,12 +4322,15 @@ class match_restore(minqlx.Plugin):
 
         _apply()
         if x is not None and y is not None and z is not None and self._is_bot_player(target):
-            # Native set_position xors EF_TELEPORT_BIT each call; do not
+            # A native teleport xors EF_TELEPORT_BIT each call; do not
             # re-teleport the bot. Fallback queue holds origin without xor.
 
             @minqlx.delay(0.15)
             def _bot_reposition():
-                if callable(getattr(minqlx, "set_position", None)):
+                if any(
+                    callable(getattr(minqlx, name, None))
+                    for name in ("teleport", "set_position")
+                ):
                     return
                 self._queue_player_position(
                     client_id, x, y, z, frames=RESTORE_POS_FRAMES_BOT
@@ -4316,7 +4381,7 @@ class match_restore(minqlx.Plugin):
     def _teleport_player(self, target, x, y, z, frames=RESTORE_POS_FRAMES):
         """One native teleport (xor EF_TELEPORT_BIT once). Queue only on fallback.
 
-        minqlx.set_position xors the teleport bit every call. Re-applying it
+        Both natives xor the teleport bit every call. Re-applying it
         for RESTORE_POS_FRAMES cancelled the snap on even counts, so other
         clients interpolated from the old origin until a later unpause.
         """
@@ -4349,7 +4414,75 @@ class match_restore(minqlx.Plugin):
         target.weapon = minqlx.Weapon(idx)
 
     @staticmethod
+    def _teleport_bit(target):
+        try:
+            return minqlx.GameClient(int(target.id)).ps.e_flags & _EF_TELEPORT_BIT
+        except (AttributeError, TypeError, ValueError, _ENGINE_ERR):
+            return None
+
+    @staticmethod
+    def _ensure_teleport_bit_changed(target, before):
+        """Leave EF_TELEPORT_BIT different from ``before``, what clients last saw.
+
+        Reviving a dead player toggles it too, and the teleport in the same frame
+        toggled it back: clients would slide the player from the corpse. The
+        direct position write does not toggle it at all."""
+        if before is None or match_restore._teleport_bit(target) != before:
+            return
+        try:
+            ent = minqlx.Entity(int(target.id))
+            minqlx.GameClient(int(target.id)).ps.e_flags ^= _EF_TELEPORT_BIT
+            ent.s.e_flags ^= _EF_TELEPORT_BIT
+        except (AttributeError, TypeError, ValueError, _ENGINE_ERR):
+            pass
+
+    @staticmethod
+    def _native_teleport(target, x, y, z):
+        """Move the player with upstream's teleport() (minqlxtended >= v1.1.1).
+
+        It runs the game's TeleportPlayer: one EF_TELEPORT_BIT toggle and a
+        relink, but also things a restore must not have, all undone here:
+        - it kills every client standing at the destination, and the players of
+          a checkpoint are moved one by one, so the others are unlinked meanwhile;
+        - it adds 1 to z, pushes 400 ups forward and sets a 160 ms knockback;
+        - it masks a negative pitch to 0..65535, which pmove clamps to 87.9 down.
+        View and velocity of the checkpoint are written by the callers.
+        False means the player was not moved.
+        """
+        teleport = getattr(minqlx, "teleport", None)
+        if not callable(teleport):
+            return False
+        cid = int(target.id)
+        unlinked = []
+        try:
+            ps = minqlx.GameClient(cid).ps
+            view = tuple(ps.viewangles)
+            delta = list(ps.delta_angles)
+            for other in range(minqlx.MAX_CLIENTS):
+                if other != cid:
+                    ent = minqlx.Entity(other)
+                    if ent.inuse and ent.r.linked:
+                        minqlx.unlink_entity(other)
+                        unlinked.append(other)
+            teleport(cid, (float(x), float(y), float(z) - 1.0), view)
+        except (AttributeError, TypeError, ValueError, _ENGINE_ERR) as exc:
+            minqlx.get_logger().warning(
+                "match_restore: native teleport failed cid=%s: %s", cid, exc
+            )
+            return False
+        finally:
+            for other in unlinked:
+                minqlx.link_entity(other)
+        ps.delta_angles = delta
+        ps.velocity = (0.0, 0.0, 0.0)
+        ps.pm_time = 0
+        ps.pm_flags &= ~_PMF_ALL_TIMES
+        return True
+
+    @staticmethod
     def _apply_player_position(target, x, y, z, teleport=True):
+        if teleport and match_restore._native_teleport(target, x, y, z):
+            return True
         pos = minqlx.Vector3((float(x), float(y), float(z)))
         if teleport:
             setter = getattr(minqlx, "set_position", None)
