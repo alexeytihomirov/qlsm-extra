@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """Copy the public plugin set into a checkout of ql-server-plugins and build its zips.
 
-    python export_public.py <ql-server-plugins checkout> [--zips <dir>] [--recordings]
+    python export_public.py <ql-server-plugins checkout> [--zips <dir>]
 
 https://github.com/alexeytihomirov/ql-server-plugins is generated from here: fix
 a plugin or its docs in this repository, run this, commit the result there.
 Only the files named below are copied. LICENSE lives in that repository alone;
 it is packed into every zip and must already be there.
 
---recordings adds the optional part for restoring from server recordings, in a
-zip of its own. The README of the public repository does not mention that part.
+The optional part for restoring from server recordings goes into a zip of its own.
 """
 from __future__ import annotations
 
@@ -23,7 +22,7 @@ ROOT = Path(__file__).resolve().parent
 PUBLIC = ROOT / 'public' / 'ql-server-plugins'
 NOTICES = 'ql-server-plugins'  # folder inside a zip for what is not a plugin file
 
-DOCS = ['README.md', 'docs/match-restore.md', 'docs/chat-rcon.md']
+DOCS = ['README.md', 'docs/match-restore.md', 'docs/chat-rcon.md', 'docs/recordings.md']
 # zip name -> plugin files, laid out as they go into minqlxtended-plugins/
 SETS = {
     'ql-server-plugins.zip': [
@@ -37,7 +36,6 @@ SETS = {
         'restore/qlmatch.py',
     ],
 }
-RECORDINGS_DOCS = ['docs/recordings.md']
 RECORDINGS_ZIP = 'ql-server-plugins-recordings.zip'
 RECORDINGS = ['qlmatch_packer.py', 'qlmatch_packer_cmd.py']
 PACKER = ROOT / 'addons' / 'qlmatch-packer' / 'assets'
@@ -67,7 +65,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('target', type=Path)
     parser.add_argument('--zips', type=Path, help='also build the release zips in this folder')
-    parser.add_argument('--recordings', action='store_true', help='also export the server recordings part')
     args = parser.parse_args()
 
     license_file = args.target / 'LICENSE'
@@ -75,15 +72,11 @@ def main() -> int:
         print(f'{args.target} is not a ql-server-plugins checkout with a LICENSE', file=sys.stderr)
         return 1
 
-    sets = dict(SETS)
-    doc_names = list(DOCS)
-    plugins = {name: read_lf(ROOT / name) for names in SETS.values() for name in names}
-    if args.recordings:
-        packer = packer_files()
-        sets[RECORDINGS_ZIP] = RECORDINGS + list(packer)
-        plugins.update({name: read_lf(ROOT / name) for name in RECORDINGS}, **packer)
-        doc_names += RECORDINGS_DOCS
-    docs = {name: read_lf(PUBLIC / name) for name in doc_names}
+    packer = packer_files()
+    plugins = {name: read_lf(ROOT / name) for names in [*SETS.values(), RECORDINGS] for name in names}
+    plugins.update(packer)
+    sets = {**SETS, RECORDINGS_ZIP: RECORDINGS + list(packer)}
+    docs = {name: read_lf(PUBLIC / name) for name in DOCS}
     for name, data in {**docs, **{f'plugins/{k}': v for k, v in plugins.items()}}.items():
         out = args.target / name
         out.parent.mkdir(parents=True, exist_ok=True)

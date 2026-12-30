@@ -19,9 +19,10 @@ This part is optional. [match_restore](match-restore.md) works without it.
 
 ## Install
 
-1. Unpack `ql-server-plugins-recordings.zip` into the `minqlxtended-plugins`
-   folder. `qlmatch_packer.py` now lies next to `essentials.py`, with a
-   `qlmatch-packer` folder beside it.
+1. Download `ql-server-plugins-recordings.zip` from the
+   [latest release](https://github.com/alexeytihomirov/ql-server-plugins/releases/latest)
+   and unpack it into the `minqlxtended-plugins` folder. `qlmatch_packer.py` now
+   lies next to `essentials.py`, with a `qlmatch-packer` folder beside it.
 2. In `server.cfg` (or the start command) switch recording on and add both
    plugins, in any order. `qlmatch_packer_cmd` is a helper, do not list it.
 
@@ -83,4 +84,6 @@ clear` removes the pairs.
 - A match in which something was restored is recorded, but do not restore from
   that recording: its clock jumps.
 - Rockets, grenades and other shots in the air are not restored.
-- Tested in duel and free for all. Team modes were not tested.
+- **Demos recorded by players on their own computers do not work.** Only the
+  recordings made by the server are used.
+- Tested only in duel and free for all. Team modes were not tested.
