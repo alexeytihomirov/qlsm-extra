@@ -306,7 +306,7 @@ export class QLDemoParser {
   parseSnapshot(msg, packetLen, messageNum) {
     const serverTime = huffmanReadLong(msg, this.huffman);
     const deltaByte = huffmanReadByte(msg, this.huffman);
-    huffmanReadByte(msg, this.huffman);
+    const snapFlags = huffmanReadByte(msg, this.huffman);
     const areamaskLen = huffmanReadByte(msg, this.huffman);
     for (let i = 0; i < areamaskLen; i++) huffmanReadByte(msg, this.huffman);
     let oldSnap = null;
@@ -327,7 +327,7 @@ export class QLDemoParser {
       if (packetLen > 0) msg.bit.value = packetLen * 8;
     }
     this.lastServerTime = serverTime;
-    const snap = { messageNum, serverTime, delta: deltaByte, playerState: ps, entities, changedEntities };
+    const snap = { messageNum, serverTime, delta: deltaByte, snapFlags, playerState: ps, entities, changedEntities };
     this.snapRing[messageNum & PACKET_MASK] = snap;
     this.snapshots.push(snap);
     this.snapshotsParsed++;

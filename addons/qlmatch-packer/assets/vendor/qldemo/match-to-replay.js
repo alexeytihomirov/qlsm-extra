@@ -8,14 +8,14 @@
 // pickups never merged - see the research doc section 6).
 
 import { QLDemoParser } from "./demo-parser.js?v=20260901d";
-import { demoToReplay } from "./demo-to-replay.js?v=20260917a";
+import { demoToReplay, itemKey } from "./demo-to-replay.js?v=20260917a";
 import { serverTimeAt } from "./demo-match-clock.js?v=20260712b";
 import { liveClientNumFromParser, liveSnapRange } from "./identity.js?v=20260829a";
 import { itemFamilyKey, loadMapPickupTable, normalizeMapKey } from "./map-item-resolve.js?v=20260901d";
 import { unpackQlMatch } from "./qlmatch-pack.js?v=20260829a";
 
 /** Bump when the merge algorithm changes so a stale sidecar can be detected and regenerated. */
-export const MATCH_REPLAY_GENERATOR_VERSION = 14;
+export const MATCH_REPLAY_GENERATOR_VERSION = 15;
 
 // All POVs of one match sit on the same 25 ms server snapshot grid (sv_fps
 // 40) - see research doc section 4.
@@ -27,6 +27,12 @@ const GAME_TICK_MS = 25;
 const POSITION_STALE_MS = 500;
 const DEATH_WINDOW_MS = 50;
 const PICKUP_WINDOW_MS = 2000;
+// The picker's own playerState and their entity in another POV carry the same
+// pickup event in the same server frame, a snapshot apart at most.
+const SAME_EVENT_MS = 50;
+// Nothing that was taken is back sooner: the shortest respawn in the game is a
+// weapon's, g_weaponRespawn whole seconds.
+const MIN_RESPAWN_MS = 1000;
 // Radius for "same physical pickup spot" across POVs/sources (entity origin
 // vs map-spawn origin vs picker position differ by droptofloor/touch range).
 const PICKUP_MATCH_DIST = 128;
@@ -49,10 +55,6 @@ function median(nums) {
   const s = nums.filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
   if (!s.length) return null;
   return s[Math.floor(s.length / 2)];
-}
-
-function itemKey(classname, x, y, z) {
-  return classname + "@" + Math.round(x) + "," + Math.round(y) + "," + Math.round(z);
 }
 
 function posGridKey(x, y, z, grid = IMPACT_POS_GRID) {
@@ -466,11 +468,61 @@ function mergeDeaths(povs) {
 
 // ---- pickup: union across POVs (PVS coverage grows with more POVs) ----
 
+/**
+ * An item seen to disappear next to a player (no pickup event behind it, so no
+ * source) was not taken if any POV sees it on its spot right then or sooner
+ * than it could have respawned: it only left the first POV's view. The same
+ * goes for the spot a watcher gave to an event on the entity of a player whose
+ * own recording, in the pack, does not have that event.
+ */
+function stillThere(povs, ev, atMs) {
+  if (ev.action !== "pickup" || ev.source === "ps") return false;
+  if (ev.source === "entity" && !povs.some((p) => p.clientNum === ev.clientNum)) return false;
+  const key = itemKey(ev.item, ev.x, ev.y, ev.z);
+  return povs.some((p) =>
+    (p.replay.itemSightings?.get(key) || []).some(
+      ([from, to]) => to + p.offsetMs >= atMs && from + p.offsetMs < atMs + MIN_RESPAWN_MS,
+    ),
+  );
+}
+
+/**
+ * A pickup seen on the picker's entity that the picker's own recording has too.
+ * Theirs names the spot; the watcher may have lost the item from view before it
+ * was taken and named its neighbour in a row of shards.
+ */
+function toldByPicker(povs, ev, atMs) {
+  if (ev.source !== "entity") return false;
+  return povs.some(
+    (p) =>
+      p.clientNum === ev.clientNum &&
+      p.replay.events.some(
+        (own) =>
+          own.event === "pickup" &&
+          own.source === "ps" &&
+          own.item === ev.item &&
+          own.clientNum === ev.clientNum &&
+          Math.abs(own.game_time_ms + p.offsetMs - atMs) <= SAME_EVENT_MS,
+      ),
+  );
+}
+
 function mergePickups(povs) {
   const all = [];
   for (const p of povs) {
+    const notTaken = new Set();
     for (const ev of p.replay.events) {
       if (ev.event !== "pickup") continue;
+      const atMs = ev.game_time_ms + p.offsetMs;
+      if (toldByPicker(povs, ev, atMs)) continue;
+      const key = itemKey(ev.item, ev.x, ev.y, ev.z);
+      if (stillThere(povs, ev, atMs)) {
+        notTaken.add(key);
+        continue;
+      }
+      // It never went away, so its return to this POV's view is no respawn.
+      const neverLeft = notTaken.delete(key);
+      if (ev.action === "respawn" && neverLeft) continue;
       all.push({ ...ev, game_time_ms: ev.game_time_ms + p.offsetMs, _povClientNum: p.clientNum });
     }
   }
@@ -573,12 +625,15 @@ function mergeDrops(povs) {
     let cur = list.length ? list[list.length - 1] : null;
     if (cur && ev.drop_game_time_ms - cur.dropMs > DROP_MERGE_WINDOW_MS) cur = null;
     if (!cur) {
-      cur = { dropMs: ev.drop_game_time_ms, lastSeenMs: ev.game_time_ms, goneMs: null, sample: ev };
+      cur = { dropMs: ev.drop_game_time_ms, lastSeenMs: ev.game_time_ms, goneMs: null, takenMs: null, sample: ev };
       list.push(cur);
       lifetimes.set(key, list);
     }
     cur.dropMs = Math.min(cur.dropMs, ev.drop_game_time_ms);
-    if (ev.action === "gone") {
+    if (ev.action === "gone" && ev.source) {
+      // A pickup event says so: no need to weigh the POVs' views.
+      cur.takenMs = Math.min(cur.takenMs ?? Infinity, ev.game_time_ms);
+    } else if (ev.action === "gone") {
       // Only the last POV to still see it decides when it went away.
       cur.goneMs = cur.goneMs == null ? ev.game_time_ms : Math.max(cur.goneMs, ev.game_time_ms);
     } else {
@@ -589,12 +644,13 @@ function mergeDrops(povs) {
   const events = [];
   for (const list of lifetimes.values()) {
     for (const cur of list) {
-      const sample = cur.sample;
+      const { source: _source, ...sample } = cur.sample;
       events.push({ ...sample, action: "drop", game_time_ms: cur.dropMs, drop_game_time_ms: cur.dropMs });
       // A POV that saw the item still lying there after another POV lost it
       // means it was never taken then - that "gone" was just PVS loss.
-      if (cur.goneMs != null && cur.goneMs >= cur.lastSeenMs) {
-        events.push({ ...sample, action: "gone", game_time_ms: cur.goneMs, drop_game_time_ms: cur.dropMs });
+      const goneMs = cur.takenMs ?? (cur.goneMs >= cur.lastSeenMs ? cur.goneMs : null);
+      if (goneMs != null) {
+        events.push({ ...sample, action: "gone", game_time_ms: goneMs, drop_game_time_ms: cur.dropMs });
       }
     }
   }
