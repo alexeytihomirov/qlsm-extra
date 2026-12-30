@@ -1,6 +1,6 @@
 {
   "id": "qlmatch-packer",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "name": "Qlmatch Packer",
   "description": "Installs the qlmatch packer and Node.js 22 on every game host at host setup and Update Plugins, and shows and rebuilds .qlmatch packs and replay files on the Demos screen. The qlmatch_packer plugin runs the packer when a match's demos are ready; needs the demo-management addon.",
   "scopes": ["global", "host"],

@@ -186,3 +186,32 @@ test("an explosion a second POV only sees late (up to 300 ms) merges into one, o
     [2200, "shaft"],
   ]);
 });
+
+const SHARD = { event: "pickup", item: "item_armor_shard", y: 0, z: 0 };
+const shardRows = (povReplays) => mergeReplays(povReplays).events
+  .filter((e) => e.event === "pickup")
+  .map((e) => [e.game_time_ms, e.action, e.x, e.source]);
+const pov = (clientNum, events, sightings = {}) => (
+  { clientNum, replay: { meta: baseMeta(), events, itemSightings: new Map(Object.entries(sightings)) } });
+
+test("an item one POV lost from view while another still sees it was not taken, and does not respawn", () => {
+  const guess = [
+    { ...SHARD, x: 0, game_time_ms: 5000, action: "pickup", clientNum: 1 },
+    { ...SHARD, x: 0, game_time_ms: 9000, action: "respawn" },
+  ];
+  const key = "item_armor_shard@0,0,0";
+  assert.deepEqual(shardRows([pov(0, guess), pov(1, [], { [key]: [[0, 6000]] })]), []);
+  // Seen by the other one up to that moment only, and next after its respawn.
+  assert.deepEqual(
+    shardRows([pov(0, guess), pov(1, [], { [key]: [[0, 4975], [30000, 40000]] })]).map((r) => r.slice(0, 3)),
+    [[5000, "pickup", 0], [9000, "respawn", 0]],
+  );
+});
+
+test("the picker's own recording names the spot, not the one who watched", () => {
+  const own = { ...SHARD, x: 0, game_time_ms: 5000, action: "pickup", clientNum: 1, source: "ps" };
+  const watched = { ...own, x: 200, source: "entity" };
+  assert.deepEqual(shardRows([pov(0, [watched]), pov(1, [own])]), [[5000, "pickup", 0, "ps"]]);
+  // Without the picker's recording the watcher's word is all there is.
+  assert.deepEqual(shardRows([pov(0, [watched]), pov(2, [])]), [[5000, "pickup", 200, "entity"]]);
+});

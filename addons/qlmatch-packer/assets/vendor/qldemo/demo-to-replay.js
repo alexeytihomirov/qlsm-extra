@@ -14,6 +14,7 @@ import {
   EF_DEAD,
   EF_FIRING,
   EF_NODRAW,
+  EF_TELEPORT_BIT,
   TR_GRAVITY,
   TR_STATIONARY,
   entityOriginAt,
@@ -42,6 +43,7 @@ import {
   meanOfDeathWeaponSlug,
 } from "./entity-events.js?v=20260830b";
 import { gameTimeAt, parseMatchClock } from "./demo-match-clock.js?v=20260712b";
+import { itemHeightFromServerinfo, movedThroughPickupReach } from "./item-reach.js";
 import {
   itemFamilyKey,
   loadMapPickupTable,
@@ -84,6 +86,9 @@ const MAX_PS_EVENTS = 2;
 // so ps.origin is within touch range of the item spawn; the radius allows
 // for one snapshot of fast movement and the item's droptofloor z offset.
 const PS_PICKUP_MATCH_RADIUS = 128;
+const CS_SERVERINFO = 0;
+// Snapshot flag the engine toggles at every map_restart, the fight start included.
+const SNAPFLAG_SERVERCOUNT = 4;
 
 const ITEM_RESPAWN_SEC = {
   item_health_mega: 35,
@@ -106,7 +111,7 @@ function respawnSec(classname) {
   return 35;
 }
 
-function itemKey(classname, x, y, z) {
+export function itemKey(classname, x, y, z) {
   return classname + "@" + Math.round(x) + "," + Math.round(y) + "," + Math.round(z);
 }
 
@@ -345,7 +350,9 @@ class StaticItemTracker {
   constructor() {
     this.registry = new Map();
     this.state = new Map();
-    this.seenPickups = new Set();
+    // key -> true when a pickup event named the item, false when its
+    // disappearance next to a player did.
+    this.seenPickups = new Map();
   }
 
   register(classname, x, y, z) {
@@ -374,19 +381,33 @@ class StaticItemTracker {
    * PS_PICKUP_MATCH_RADIUS of (x, y, z), or null. Used to snap a ps pickup
    * event onto the registry spot the PVS heuristic tracks, so both paths
    * name and place the same physical pickup identically.
+   * Of several (a row of shards or small healths) the taken one is within
+   * pickup reach and has just gone from the snapshot (visibleKeys).
    */
-  nearestFamilyMatch(classname, x, y, z) {
+  nearestFamilyMatch(classname, x, y, z, visibleKeys, itemHeight) {
     const family = itemFamilyKey(classname);
     let best = null;
-    let bestD = PS_PICKUP_MATCH_RADIUS;
+    let bestRank = Infinity;
+    let bestD = Infinity;
     for (const item of this.registry.values()) {
       if (itemFamilyKey(item.classname) !== family) continue;
       // An item awaiting respawn can't be the one just picked - lets a run
       // through a shard group resolve each of its 3 ps events to a
       // different shard instead of the same nearest one three times.
-      if (this.seenPickups.has(item.key)) continue;
+      const pending = this.seenPickups.has(item.key);
+      if (this.seenPickups.get(item.key) === true) continue;
       const d = Math.hypot(item.x - x, item.y - y, item.z - z);
-      if (d <= bestD) {
+      if (d > PS_PICKUP_MATCH_RADIUS) continue;
+      const inReach = movedThroughPickupReach(null, { x, y, z }, item, itemHeight);
+      // Taken by its disappearance alone: this event may be what confirms it.
+      if (pending && !inReach) continue;
+      let rank;
+      if (visibleKeys.has(item.key)) rank = 4;
+      else if (!inReach) rank = 3;
+      else if (pending) rank = 2;
+      else rank = this.state.get(item.key)?.wasVisible ? 0 : 1;
+      if (rank < bestRank || (rank === bestRank && d <= bestD)) {
+        bestRank = rank;
         bestD = d;
         best = item;
       }
@@ -395,7 +416,7 @@ class StaticItemTracker {
   }
 
   /**
-   * hasNearbyPlayer(x, y): item leaving PVS only means "picked up" if a tracked
+   * pickerOf(item): item leaving PVS only means "picked up" if a tracked
    * player was actually close enough to touch it — otherwise it just scrolled
    * out of the POV's view (true for most of the map most of the time) and must
    * stay registered so a real pickup later isn't lost.
@@ -407,7 +428,7 @@ class StaticItemTracker {
    * overlay un-hide the marker on the exact frame the item actually comes back
    * instead of after a guessed `respawn_sec`.
    */
-  collectPickups(visibleKeys, gameTimeMs, wallT, hasNearbyPlayer) {
+  collectPickups(visibleKeys, gameTimeMs, wallT, pickerOf) {
     const pickups = [];
     const respawns = [];
     for (const [key, item] of this.registry) {
@@ -422,7 +443,8 @@ class StaticItemTracker {
       }
       const st = this.state.get(key);
       if (!st?.wasVisible) continue;
-      if (!hasNearbyPlayer(item.x, item.y)) {
+      const picker = pickerOf(item);
+      if (!picker) {
         st.wasVisible = false;
         st.missStreak = 0;
         this.state.set(key, st);
@@ -433,13 +455,36 @@ class StaticItemTracker {
         this.state.set(key, st);
         continue;
       }
-      this.seenPickups.add(key);
+      this.seenPickups.set(key, false);
       st.wasVisible = false;
       st.missStreak = 0;
       this.state.set(key, st);
-      pickups.push({ item, gameTimeMs, wallT });
+      pickups.push({ item, picker, gameTimeMs, wallT });
     }
     return { pickups, respawns };
+  }
+}
+
+/**
+ * When each map item was in this recording's view: item key -> [[from, to], ...]
+ * in game_time_ms. One POV losing an item from view next to a player is not a
+ * pickup if another POV still sees it there; mergePickups() asks that here.
+ */
+class ItemSightings {
+  constructor() {
+    this.byKey = new Map();
+    this.prevMs = null;
+  }
+
+  see(visibleKeys, gameTimeMs) {
+    for (const key of visibleKeys) {
+      const spans = this.byKey.get(key) || [];
+      const last = spans[spans.length - 1];
+      if (last && last[1] === this.prevMs) last[1] = gameTimeMs;
+      else spans.push([gameTimeMs, gameTimeMs]);
+      this.byKey.set(key, spans);
+    }
+    this.prevMs = gameTimeMs;
   }
 }
 
@@ -538,15 +583,23 @@ class DroppedItemTracker {
     return fresh;
   }
 
+  /** The record of a drop that a pickup event names as taken, or null. */
+  take(itemId, x, y, z) {
+    const key = dropSpotKey(itemId, x, y, z);
+    const rec = this.live.get(key);
+    this.live.delete(key);
+    return rec || null;
+  }
+
   /**
    * Drops that vanished this snapshot with a player standing on them, i.e.
    * taken rather than merely out of view. Same discipline as
-   * StaticItemTracker.collectPickups: without the nearby-player test every
+   * StaticItemTracker.collectPickups: without the pickup-reach test every
    * drop would "disappear" the moment the POV turned around. A drop that
    * simply timed out needs no event at all - its dropMs plus the fixed
    * lifetime already says when it went away.
    */
-  collectTaken(visibleKeys, gameTimeMs, hasNearbyPlayer) {
+  collectTaken(visibleKeys, gameTimeMs, pickerOf) {
     const taken = [];
     for (const [key, rec] of this.live) {
       if (visibleKeys.has(key)) continue;
@@ -555,7 +608,7 @@ class DroppedItemTracker {
         continue;
       }
       if (gameTimeMs <= rec.lastSeen) continue;
-      if (!hasNearbyPlayer(rec.x, rec.y)) continue;
+      if (!pickerOf(rec)) continue;
       this.live.delete(key);
       taken.push({ rec, gameTimeMs });
     }
@@ -588,7 +641,7 @@ function dropEvent(action, rec, gameTimeMs, wallT) {
  * event position. Shared by both the playerState-ring and entity-event
  * pickup paths below.
  */
-function resolveExactPickupItem(canonical, x, y, z, staticItems, mapTable, takenDrops) {
+function resolveExactPickupItem(canonical, x, y, z, staticItems, mapTable, takenDrops, visibleKeys, itemHeight) {
   // canonical is always the event's own bg_itemlist name - server-authoritative
   // and precise (distinguishes e.g. ammo_rockets from weapon_rocketlauncher,
   // item_armor_combat from item_armor_jacket). match/spawn below are used
@@ -604,7 +657,7 @@ function resolveExactPickupItem(canonical, x, y, z, staticItems, mapTable, taken
   // the raw canonical names (item_armor_jacket "GA", item_armor_combat "YA")
   // - not map-item-resolve.js's own CLASS_MAP output, which invented
   // "item_armor_yellow" as if jacket/combat were the same item; they aren't.
-  const match = staticItems.nearestFamilyMatch(canonical, x, y, z);
+  const match = staticItems.nearestFamilyMatch(canonical, x, y, z, visibleKeys, itemHeight);
   // A weapon dropped next to its own map spot: the drop that just vanished
   // from under the player is what was taken, the map item keeps its state.
   const distTo = (it) => Math.hypot(it.x - x, it.y - y, it.z - z);
@@ -612,15 +665,33 @@ function resolveExactPickupItem(canonical, x, y, z, staticItems, mapTable, taken
     .filter((d) => d.classname === canonical && distTo(d) <= PS_PICKUP_MATCH_RADIUS)
     .sort((a, b) => distTo(a) - distTo(b))[0];
   if (drop && (!match || distTo(drop) < distTo(match))) {
-    return { item: { classname: canonical, x: drop.x, y: drop.y, z: drop.z }, approxPos: true };
+    return { item: { classname: canonical, x: drop.x, y: drop.y, z: drop.z }, approxPos: true, drop };
   }
   if (match) {
-    staticItems.seenPickups.add(match.key);
+    staticItems.seenPickups.set(match.key, true);
     return { item: { classname: canonical, x: match.x, y: match.y, z: match.z }, approxPos: false };
   }
   const spawn = resolvePickupRowAt(mapTable, x, y, z, PS_PICKUP_MATCH_RADIUS);
   const item = spawn ? { classname: canonical, x: spawn.x, y: spawn.y, z: spawn.z } : { classname: canonical, x, y, z };
   return { item, approxPos: true };
+}
+
+/** Settled map items (not drops) of a snapshot, as [{ classname, x, y, z }]. */
+function mapItemsIn(snap) {
+  const items = [];
+  for (const ent of snap.entities || []) {
+    if (ent.eType !== ET_ITEM || (ent.modelindex2 | 0) === 1 || ent.pos.trType !== TR_STATIONARY) continue;
+    // ent.modelindex on an item entity is a bg_itemlist index (same table
+    // EV_ITEM_PICKUP's eventParm resolves through via QL91_ITEM_CLASSNAMES),
+    // NOT a gamestate.models[] model index - that table is empty for every
+    // real .dm_91 capture seen so far, so indexing into it always produced
+    // "" and silently fell through to a 64-unit position-tolerance guess.
+    const classname = QL91_ITEM_CLASSNAMES[ent.modelindex | 0];
+    if (!classname) continue;
+    const [x, y, z] = entityOriginAt(ent, snap.serverTime);
+    items.push({ classname, x, y, z });
+  }
+  return items;
 }
 
 /** Dropped items (LaunchItem() sets modelindex2 1) of a snapshot, by entity number. */
@@ -630,7 +701,7 @@ function droppedItemsIn(snap) {
     if (ent.eType !== ET_ITEM || (ent.modelindex2 | 0) !== 1) continue;
     const classname = QL91_ITEM_CLASSNAMES[ent.modelindex | 0];
     const [x, y, z] = entityOriginAt(ent, snap.serverTime);
-    if (classname && isSaneWorldOrigin(x, y, z)) drops.set(ent.number, { classname, x, y, z });
+    if (classname && isSaneWorldOrigin(x, y, z)) drops.set(ent.number, { itemId: ent.modelindex | 0, classname, x, y, z });
   }
   return drops;
 }
@@ -754,13 +825,28 @@ function entityPreferredForClient(ent, prevEntNum, clientNum) {
   return ent.number > (prevEntNum ?? -1);
 }
 
-function playerNearItem(playersByCn, x, y, radius = 128) {
-  for (const p of playersByCn.values()) {
-    const dx = p.x - x;
-    const dy = p.y - y;
-    if (dx * dx + dy * dy <= radius * radius) return p;
+/**
+ * The player who could have taken an item that is not in this snapshot any
+ * more: the nearest one whose move since the previous snapshot went through the
+ * item's pickup reach (see item-reach.js), or null.
+ */
+function pickerInReach(playersByCn, prevPlayersByCn, item, itemHeight) {
+  let best = null;
+  let bestD = Infinity;
+  for (const [clientNum, p] of playersByCn) {
+    const prev = prevPlayersByCn.get(clientNum);
+    // The dead take nothing; the one who died this very frame still could.
+    if (p.alive === false && prev?.alive !== true) continue;
+    // Teleported or respawned: the way between the two spots was not walked.
+    const from = prev && prev.teleportBit === p.teleportBit ? prev : null;
+    if (!movedThroughPickupReach(from, p, item, itemHeight)) continue;
+    const d = Math.hypot(p.x - item.x, p.y - item.y, p.z - item.z);
+    if (d < bestD) {
+      best = p;
+      bestD = d;
+    }
   }
-  return null;
+  return best;
 }
 
 function impactKind(ev, weapon) {
@@ -936,6 +1022,7 @@ function playerRowFromEntity(ent, serverTime, rosterByClient, clientNum) {
     health: vitalsPopulated ? saneVital(ent.health) : null,
     armor: vitalsPopulated ? saneVital(ent.armor) : null,
     alive: !dead,
+    teleportBit: ent.eFlags & EF_TELEPORT_BIT,
     powerups: powerups.length ? powerups : undefined,
   };
 }
@@ -955,6 +1042,7 @@ function playerRowFromPs(ps, rosterByClient, serverTime, clientNum, lastVitals, 
   row.pitch = pitchFromViewangles(ps.viewangles);
   row = withCarriedVitals(row, clientNum, lastVitals, ps);
   if (poseState) row = applyPovDeathFreeze(row, clientNum, ps, poseState);
+  row.teleportBit = ps.eFlags & EF_TELEPORT_BIT;
   // Only ever available for the recording player's own playerState (chase-cam
   // entities never carry ammo/stats) - future !restore match needs this
   // instead of guessing inventory from pickup history.
@@ -1061,10 +1149,14 @@ export function demoToReplay(parser, options = {}) {
 
   const staticItems = new StaticItemTracker();
   const droppedItems = new DroppedItemTracker();
+  const itemSightings = new ItemSightings();
+  const itemHeight = itemHeightFromServerinfo(parser.gamestate.configstrings?.[CS_SERVERINFO]);
+  let prevPlayersByCn = new Map();
+  let prevServerCount = null;
   const lastVitals = new Map();
   const povPoseState = new Map();
   // Raw entityState.event byte (id + toggle bits, see EV_ITEM_PICKUP comment
-  // above) last observed per OTHER player's clientNum - a change from the
+  // above) last observed per OTHER player's entity - a change from the
   // stored value is this POV's signal that that entity just fired a new
   // event, mirroring the ring-sequence check the ps.events path below does
   // for the POV's own player. Entity events here don't get demo-parser's
@@ -1106,6 +1198,8 @@ export function demoToReplay(parser, options = {}) {
     const drops = droppedItemsIn(snap);
     const takenDrops = [...prevDrops].filter(([num]) => !drops.has(num)).map(([, d]) => d);
     prevDrops = drops;
+    const mapItems = mapItemsIn(snap);
+    const snapItems = new Set(mapItems.map((it) => itemKey(it.classname, it.x, it.y, it.z)));
 
     if (gameTimeMs >= 0 && !fightItemsReady) {
       staticItems.registry.clear();
@@ -1113,6 +1207,15 @@ export function demoToReplay(parser, options = {}) {
       staticItems.seenPickups.clear();
       fightItemsReady = true;
     }
+
+    const serverCount = snap.snapFlags & SNAPFLAG_SERVERCOUNT;
+    if (prevServerCount !== null && serverCount !== prevServerCount) {
+      // A new world: nobody walked here from where they stood before, and an
+      // item out of view now was not taken.
+      prevPlayersByCn = new Map();
+      staticItems.forgetVisible();
+    }
+    prevServerCount = serverCount;
 
     // UDT order: ET_PLAYER entities first, then followed player from playerState.
     // In spectator mode, fall back to null (not the spectator's own slot) —
@@ -1132,6 +1235,15 @@ export function demoToReplay(parser, options = {}) {
       staticItems.forgetVisible();
       prevPsClientNum = psClientNum;
     }
+
+    const pushExactPickup = (canonical, x, y, z, clientNum, nickname, source) => {
+      const { item, approxPos, drop } = resolveExactPickupItem(
+        canonical, x, y, z, staticItems, mapTable, takenDrops, snapItems, itemHeight,
+      );
+      events.push(buildExactPickupEvent(wallT, gameTimeMs, item, clientNum, nickname, source, approxPos));
+      const rec = drop && droppedItems.take(drop.itemId, drop.x, drop.y, drop.z);
+      if (rec) events.push({ ...dropEvent("gone", rec, gameTimeMs, wallT), source });
+    };
 
     // Players actively firing the LG this snapshot (weapon + EF_FIRING), with
     // the aim angles needed to draw their beam - see lgBeamEndpoint() above.
@@ -1161,19 +1273,19 @@ export function demoToReplay(parser, options = {}) {
       // effect (overheal, ammo, held weapon) that a restore at a later
       // match time must see; only "seen a prior raw value first" guards
       // against a stale first-sighting looking like a fresh pickup.
+      // Kept per entity, not per client: a body carries its owner's clientNum
+      // too, and read in turn with the live player it made the same event look
+      // new every snapshot for as long as it lay there.
       if (includePickups) {
         const rawEvent = ent.event | 0;
-        const prevRaw = lastPlayerEventRaw.get(clientNum);
-        lastPlayerEventRaw.set(clientNum, rawEvent);
+        const prevRaw = lastPlayerEventRaw.get(ent.number);
+        lastPlayerEventRaw.set(ent.number, rawEvent);
         if (prevRaw !== undefined && rawEvent !== 0 && rawEvent !== prevRaw) {
           const evId = entityEventId(ent);
           if (evId === EV_ITEM_PICKUP || evId === EV_GLOBAL_ITEM_PICKUP) {
             const canonical = QL91_ITEM_CLASSNAMES[ent.eventParm | 0];
             if (canonical) {
-              const { item, approxPos } = resolveExactPickupItem(canonical, row.x, row.y, row.z, staticItems, mapTable, takenDrops);
-              events.push(
-                buildExactPickupEvent(wallT, gameTimeMs, item, clientNum, row.nickname, "entity", approxPos),
-              );
+              pushExactPickup(canonical, row.x, row.y, row.z, clientNum, row.nickname, "entity");
             }
           }
         }
@@ -1209,7 +1321,7 @@ export function demoToReplay(parser, options = {}) {
       playersByCn.set(psRow.clientNum, psRow);
     }
 
-    const snapItems = new Set();
+    for (const it of mapItems) staticItems.register(it.classname, it.x, it.y, it.z);
     const snapDrops = new Set();
     const newDrops = [];
     const projectiles = [];
@@ -1259,17 +1371,7 @@ export function demoToReplay(parser, options = {}) {
           }
           continue;
         }
-        if (ent.pos.trType !== TR_STATIONARY) continue;
-        const [x, y, z] = entityOriginAt(ent, snap.serverTime);
-        // ent.modelindex on an item entity is a bg_itemlist index (same table
-        // EV_ITEM_PICKUP's eventParm resolves through via QL91_ITEM_CLASSNAMES),
-        // NOT a gamestate.models[] model index - that table is empty for every
-        // real .dm_91 capture seen so far, so indexing into it always produced
-        // "" and silently fell through to a 64-unit position-tolerance guess.
-        const classname = QL91_ITEM_CLASSNAMES[ent.modelindex | 0] || "";
-        if (!classname) continue;
-        const key = staticItems.register(classname, x, y, z);
-        snapItems.add(key);
+        continue; // map items: registered above
       }
       collectFxFromEntity(ent, snap, impacts, projectiles, seenExplosions);
     }
@@ -1344,18 +1446,7 @@ export function demoToReplay(parser, options = {}) {
           if (!canonical) continue;
           const [px, py, pz] = ps.origin || [];
           if (!Number.isFinite(px)) continue;
-          const { item, approxPos } = resolveExactPickupItem(canonical, px, py, pz, staticItems, mapTable, takenDrops);
-          events.push(
-            buildExactPickupEvent(
-              wallT,
-              gameTimeMs,
-              item,
-              psClientNum,
-              playersByCn.get(psClientNum)?.nickname,
-              "ps",
-              approxPos,
-            ),
-          );
+          pushExactPickup(canonical, px, py, pz, psClientNum, playersByCn.get(psClientNum)?.nickname, "ps");
         }
       }
       psPrevEventSeq = seq;
@@ -1386,18 +1477,7 @@ export function demoToReplay(parser, options = {}) {
           const canonical = QL91_ITEM_CLASSNAMES[ps.externalEventParm | 0];
           const [px, py, pz] = ps.origin || [];
           if (canonical && Number.isFinite(px)) {
-            const { item, approxPos } = resolveExactPickupItem(canonical, px, py, pz, staticItems, mapTable, takenDrops);
-            events.push(
-              buildExactPickupEvent(
-                wallT,
-                gameTimeMs,
-                item,
-                psClientNum,
-                playersByCn.get(psClientNum)?.nickname,
-                "ps",
-                approxPos,
-              ),
-            );
+            pushExactPickup(canonical, px, py, pz, psClientNum, playersByCn.get(psClientNum)?.nickname, "ps");
           }
         }
       }
@@ -1405,7 +1485,7 @@ export function demoToReplay(parser, options = {}) {
     }
 
     if (includePickups && gameTimeMs >= 0) {
-      const hasNearbyPlayer = (x, y) => !!playerNearItem(playersByCn, x, y);
+      const pickerOf = (item) => pickerInReach(playersByCn, prevPlayersByCn, item, itemHeight);
       for (const rec of newDrops) {
         dropEvents++;
         events.push(dropEvent("drop", rec, rec.dropMs, wallT));
@@ -1413,13 +1493,12 @@ export function demoToReplay(parser, options = {}) {
       for (const { rec, gameTimeMs: takenMs } of droppedItems.collectTaken(
         snapDrops,
         gameTimeMs,
-        hasNearbyPlayer,
+        pickerOf,
       )) {
         events.push(dropEvent("gone", rec, takenMs, wallT));
       }
-      const { pickups, respawns } = staticItems.collectPickups(snapItems, gameTimeMs, wallT, hasNearbyPlayer);
+      const { pickups, respawns } = staticItems.collectPickups(snapItems, gameTimeMs, wallT, pickerOf);
       for (const pickup of pickups) {
-        const picker = playerNearItem(playersByCn, pickup.item.x, pickup.item.y);
         events.push({
           t: pickup.wallT,
           event: "pickup",
@@ -1429,8 +1508,8 @@ export function demoToReplay(parser, options = {}) {
           z: round1(pickup.item.z),
           action: "pickup",
           game_time_ms: pickup.gameTimeMs,
-          clientNum: picker?.clientNum ?? povClientNum ?? undefined,
-          nickname: picker?.nickname,
+          clientNum: pickup.picker.clientNum,
+          nickname: pickup.picker.nickname,
           respawn_sec: respawnSec(pickup.item.classname),
         });
       }
@@ -1447,6 +1526,9 @@ export function demoToReplay(parser, options = {}) {
         });
       }
     }
+
+    itemSightings.see(snapItems, gameTimeMs);
+    prevPlayersByCn = playersByCn;
 
     const players = [...playersByCn.values()].sort((a, b) => a.clientNum - b.clientNum);
     const poseKey = playersPoseKey(players);
@@ -1563,6 +1645,7 @@ export function demoToReplay(parser, options = {}) {
       })),
     },
     events,
+    itemSightings: itemSightings.byKey,
     respawnSec,
     ITEM_RESPAWN_SEC,
   };

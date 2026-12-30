@@ -133,6 +133,21 @@ filename template differs, or `!restore match` will not find it.
 (`MATCH_REPLAY_GENERATOR_VERSION` in `vendor/qldemo/match-to-replay.js`) so
 stale sidecars can be detected and regenerated after upgrades.
 
+Pickups in the sidecar (generator version 15, addon 1.5.1): an event with
+`source` was told by the game, either by the picker's own recording (`ps`) or
+by their entity in someone else's (`entity`). One without `source` is worked
+out from an item gone from a snapshot, and only when
+
+- a living player went through the item's real pickup box since the previous
+  snapshot: 36 units aside, 50 below the item, `g_itemHeight` + 29 above it
+  (`vendor/qldemo/item-reach.js`; `g_itemHeight` is read from the recording);
+- no other recording of the match still sees the item there.
+
+Anything else only left the recorded view and stays where it was. Before
+version 15 a player within 128 units on any floor was enough, so
+`!restore match` could hide items nobody had taken. Rebuild a pack to correct
+its sidecar.
+
 View direction in the sidecar (generator version 13, addon 1.3.4): every
 `positions` player row has `yaw` and `pitch` in degrees (one decimal, pitch
 positive looks down; the recording player's own row from the playerState, the

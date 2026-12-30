@@ -512,3 +512,80 @@ test("a spectator switching to another player does not turn the items left behin
   const replay = demoToReplay(parser, { mapTable: null });
   assert.equal(replay.events.filter((e) => e.event === "pickup").length, 0);
 });
+const ARMOR_SHARD_INDEX = 1; // QL91_ITEM_CLASSNAMES[1] (constants.js)
+const shardAt = (number, x, y = 0, z = 0) => ({ ...itemEntity({ x, y, z, modelindex: ARMOR_SHARD_INDEX }), number });
+const pickupRows = (replay) => replay.events
+  .filter((e) => e.event === "pickup")
+  .map((e) => [e.game_time_ms, e.action, e.x, e.clientNum, e.source]);
+
+test("an item gone from the snapshot counts as taken only within the game's pickup reach, height included", () => {
+  const replayAt = (z, serverinfo) => {
+    const parser = fakeParser([
+      { serverTime: 1000, entities: [shardAt(200, 0), otherPlayerEntity({ clientNum: 1, x: 20, y: 0, z })] },
+      { serverTime: 1025, entities: [otherPlayerEntity({ clientNum: 1, x: 20, y: 0, z })] },
+    ]);
+    parser.gamestate.configstrings = { 0: serverinfo };
+    return pickupRows(demoToReplay(parser, { povClientNum: 0, mapTable: [], includePickups: true }));
+  };
+  const taken = [[25, "pickup", 0, 1, undefined]];
+  assert.deepEqual(replayAt(24, "\\g_itemHeight\\15"), taken);
+  assert.deepEqual(replayAt(60, "\\g_itemHeight\\15"), [], "a floor above, duel item height");
+  assert.deepEqual(replayAt(60, "\\g_itemHeight\\35"), taken);
+  assert.deepEqual(replayAt(448, "\\g_itemHeight\\35"), []);
+});
+
+test("players moved by a map_restart did not run through the items in between", () => {
+  const at = (serverTime, snapFlags, x, items) => (
+    { serverTime, snapFlags, entities: [...items, otherPlayerEntity({ clientNum: 1, x, y: 0, z: 0 })] });
+  const run = (flags) => pickupRows(demoToReplay(
+    fakeParser([at(1000, 0, -300, [shardAt(200, 0)]), at(1025, flags, 300, [])]),
+    { povClientNum: 0, mapTable: [], includePickups: true },
+  ));
+  assert.equal(run(0).length, 1);
+  assert.equal(run(4).length, 0, "SNAPFLAG_SERVERCOUNT toggled");
+});
+
+test("a pickup event in a row of shards names the one that has just gone, not the nearest", () => {
+  const event = { event: EV_ITEM_PICKUP_RAW, eventParm: ARMOR_SHARD_INDEX };
+  const replay = demoToReplay(
+    fakeParser([
+      { serverTime: 1000, entities: [shardAt(200, 0), shardAt(201, 48), otherPlayerEntity({ clientNum: 1, x: 10, y: 0, z: 0 })] },
+      { serverTime: 1025, entities: [shardAt(200, 0), otherPlayerEntity({ clientNum: 1, x: 16, y: 0, z: 0, ...event })] },
+    ]),
+    { povClientNum: 0, mapTable: [], includePickups: true },
+  );
+  assert.deepEqual(pickupRows(replay), [[25, "pickup", 48, 1, "entity"]]);
+});
+
+test("the body of a player lying next to the living one does not repeat their last pickup", () => {
+  // Real f7tortured duel: one small health was reported again every snapshot,
+  // and with that the next ones in the row.
+  const body = { ...otherPlayerEntity({ clientNum: 1, x: 900, y: 0, z: 0 }), clientNum: 1 };
+  const alive = (over) => ({ ...otherPlayerEntity({ clientNum: 1, x: 10, y: 0, z: 0, ...over }), number: 1, clientNum: 1 });
+  const event = { event: EV_ITEM_PICKUP_RAW, eventParm: ARMOR_SHARD_INDEX };
+  const replay = demoToReplay(
+    fakeParser([
+      { serverTime: 1000, entities: [alive(), body, shardAt(200, 0), shardAt(201, 48)] },
+      { serverTime: 1025, entities: [alive(event), body, shardAt(201, 48)] },
+      { serverTime: 1050, entities: [alive(event), body, shardAt(201, 48)] },
+      { serverTime: 1075, entities: [alive(event), body, shardAt(201, 48)] },
+    ]),
+    { povClientNum: 0, mapTable: [], includePickups: true },
+  );
+  assert.deepEqual(pickupRows(replay), [[25, "pickup", 0, 1, "entity"]]);
+});
+
+test("a dropped weapon named by a pickup event is gone at that moment", () => {
+  const dropped = { ...itemEntity({ x: 45, y: 0, z: 0, modelindex: WEAPON_ROCKETLAUNCHER_INDEX }), number: 300, modelindex2: 1 };
+  const other = (over = {}) => otherPlayerEntity({ clientNum: 1, x: 40, y: 0, z: 0, ...over });
+  const replay = demoToReplay(
+    fakeParser([
+      { serverTime: 100000, playerState: null, entities: [other(), dropped], changedEntities: [] },
+      { serverTime: 100500, playerState: null, entities: [other(), dropped], changedEntities: [] },
+      { serverTime: 100525, playerState: null, entities: [other({ event: EV_ITEM_PICKUP_RAW, eventParm: WEAPON_ROCKETLAUNCHER_INDEX })], changedEntities: [] },
+    ]),
+    { mapTable: [], includePickups: true },
+  );
+  const gone = replay.events.filter((e) => e.event === "item_drop" && e.action === "gone");
+  assert.deepEqual(gone.map((e) => [e.game_time_ms, e.x, e.source]), [[525, 45, "entity"]]);
+});

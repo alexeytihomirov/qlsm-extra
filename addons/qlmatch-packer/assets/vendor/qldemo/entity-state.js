@@ -17,6 +17,7 @@ export const TR_GRAVITY = 5;
 
 /** dm_91 entity flags (UDT look_up_tables EntityFlag). */
 export const EF_DEAD = 1;
+export const EF_TELEPORT_BIT = 1 << 2; // toggled by every teleport and respawn
 export const EF_NODRAW = 1 << 7;
 export const EF_FIRING = 1 << 8;
 
