@@ -3,6 +3,8 @@
 // live-overlay never has to depend on demo-editor - see zip-read.js for the
 // same pattern.
 
+import { TEAM_SPECTATOR } from "./constants.js";
+
 export const SERVER_TIME_RESET_MS = 1000;
 
 export function snapTime(snap) {
@@ -39,6 +41,10 @@ export function liveClientNumFromParser(parser) {
     if (Number.isInteger(gs) && gs >= 0) return gs;
     if (lastCn != null) return lastCn;
   }
+  // A player who ends up spectating carries the followed player's number in the
+  // last snapshots, not their own.
+  const own = (parser?.clientChanges || []).findLast((c) => c.clientNum === gs);
+  if (own && lastCn !== gs && (!own.row || own.row.t === TEAM_SPECTATOR)) return gs;
   if (lastCn != null) return lastCn;
   return Number.isInteger(gs) && gs >= 0 ? gs : 0;
 }

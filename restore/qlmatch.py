@@ -148,8 +148,13 @@ def demo_duration_ms(window=None, sidecar=None):
 
     Prefer the pack manifest window (same value `match list` shows). Fall
     back to the last positions event so a sidecar-only restore still rejects
-    times past the recorded feed.
+    times past the recorded feed. A match with pauses is the exception: the
+    window counts them (serverTime), the scoreboard clock does not.
     """
+    if sidecar is not None and (sidecar.get("meta") or {}).get("clock_pauses"):
+        last = last_positions_ms(sidecar.get("events"))
+        if last is not None:
+            return last
     dur = duration_ms_from_window(window)
     if dur is not None:
         return dur
@@ -724,8 +729,12 @@ def build_item_rows(pickup_state, map_spawns_table, target_ms, map_key, wall_now
     return rows
 
 
-def has_drop_events(events):
-    """True when this sidecar's packer tracked death drops at all."""
+def has_drop_events(events, sidecar_meta=None):
+    """True when this sidecar's packer tracked death drops at all. Generator 14
+    and later (the ones writing clock_pauses) always do, so no item_drop event
+    there means the floor was clean for the whole match."""
+    if "clock_pauses" in (sidecar_meta or {}):
+        return True
     for ev in events or []:
         if isinstance(ev, dict) and ev.get("event") == "item_drop":
             return True
@@ -1063,7 +1072,7 @@ def build_checkpoint_doc(sidecar, target_ms, map_spawns_table, map_key, wall_now
     # packer that tracks them; an older sidecar has no `item_drop` events at
     # all, and an empty `drops` list there would read as "the floor was clean"
     # and wipe drops the operator can see.
-    if has_drop_events(events):
+    if has_drop_events(events, sidecar.get("meta")):
         doc["drops"] = build_drop_rows(events, target_ms)
     warning = pause_warning(sidecar.get("meta"))
     return doc, warning, snap_t

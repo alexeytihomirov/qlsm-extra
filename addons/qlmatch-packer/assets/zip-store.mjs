@@ -1,12 +1,6 @@
-// Minimal zip writer, STORE only (no compression) — the .qlmatch contract
-// (ql-demo-recorder/docs/superpowers/prompts/
-// 2026-08-17-sv-demorecord-multi-pov-AGENT-PROMPT.md) explicitly allows
+// Minimal zip writer, STORE only (no compression) — the .qlmatch contract explicitly allows
 // STORE, and .dm_91 payloads are dense binary that barely compresses.
-// Descended from the _tmp/overkilldemos/zip-store.mjs prototype with one
-// real fix: that prototype wrote 0 into every CRC-32 field, which
-// demo-editor's own zip-read.js never checks but Python's zipfile / unzip
-// do — a pack handed to any other consumer (e.g. forwarded off-host) would fail CRC
-// validation there. This writer computes real CRC-32s.
+// Writes real CRC-32s: Python's zipfile and unzip validate them.
 
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);

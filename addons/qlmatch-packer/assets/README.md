@@ -1,10 +1,12 @@
 # qlmatch-packer
 
 Builds one `.qlmatch` package (zip, STORE) per finished match from the
-per-player POV `.dm_91` files and `index/*.snaps.json` that the native demo
-capture of the minqlxtended fork (alexeytihomirov/minqlxtended, built on a
-host with the runtime-source addon) leaves in an instance's demo directory,
-Delivery off the host is not done here: the file-forwarder addon forwards
+per-player POV `.dm_91` files and `index/*.snaps.json` in an instance's demo
+directory. They come from the stock `match_demos.py` plugin on upstream
+minqlxtended v1.1.1 (`sv_demoRecord 1`; take the plugin from the v1.1.1 tag of
+minqlxtended-plugins, the current master needs a newer engine), or from the
+native demo capture of the minqlxtended fork (alexeytihomirov/minqlxtended,
+built on a host with the runtime-source addon). Delivery off the host is not done here: the file-forwarder addon forwards
 the finished files.
 
 Contract: `ql-demo-recorder/docs/superpowers/prompts/2026-08-17-sv-demorecord-multi-pov-AGENT-PROMPT.md`,
@@ -17,9 +19,10 @@ section "Post-process (off the game thread) -> `.qlmatch`".
   after host setup and after the "Update Plugins" host action). Requires
   Node.js >= 22 (installed by the same playbook from NodeSource;
   `vendor/qldemo` uses `import ... with { type: "json" }`).
-- No automatic trigger: nothing launches the packer when a match ends (the
-  plugin that did was retired). A first pack is built by running pack.mjs on
-  the host by hand (see CLI below). The Demos screen's rebuild actions
+- The `qlmatch_packer.py` plugin launches it when a match's demos are ready:
+  on `match_demos_finalized` (the stock `match_demos.py`) or on
+  `demo_match_finalized` (the fork's engine), once per match. It can also be
+  run by hand (see CLI below). The Demos screen's rebuild actions
   (`rebuild_ops.py`) run the same scripts over SSH, but only for a match that
   already has a `.qlmatch`. Output goes to `<demo_dir>/<match_id>.packer.log`;
   if the packer (or node) is missing on the host, no `.qlmatch` is built and

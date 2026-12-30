@@ -1,25 +1,17 @@
 #!/usr/bin/env node
 // qlmatch packer — builds one {name}.qlmatch (zip, STORE) per finished match
 // out of the trimmed per-player POV .dm_91 files + index/*.snaps.json that
-// minqlxtended's native demo capture (demo_match.c, vendored in
-// ql-assets/patches/minqlxtended/) leaves in the instance demo directory,
-// then generates the {match_id}_{map}.replay.json.gz merged-replay sidecar
+// the stock match_demos.py plugin (upstream minqlxtended v1.1.1) or the
+// minqlxtended fork's own capture (demo_match.c) leaves in the instance demo
+// directory, then generates the {match_id}_{map}.replay.json.gz merged-replay sidecar
 // next to the pack (qlmatch-to-replay.mjs child process).
 //
-// Contract: ql-demo-recorder/docs/superpowers/prompts/
-// 2026-08-17-sv-demorecord-multi-pov-AGENT-PROMPT.md, section
-// "Post-process (off the game thread) -> .qlmatch". This process is that
-// packer. Nothing launches it automatically any more (demo_native_autorecord.py
-// was retired): it runs by hand on the host or from the qlmatch-packer addon's
-// rebuild actions over SSH, never on the QLDS game thread or inside the QLDS
-// process.
+// The qlmatch_packer.py plugin launches it when a match's demos are ready; it
+// also runs by hand on the host or from the qlmatch-packer addon's rebuild
+// actions over SSH. Always a process of its own, never on the QLDS game thread.
 //
-// Demo protocol parsing (player identity, teams, gametype) reuses the
-// parser originally vendored from ql-stream-tools/live-overlay/lib/qldemo
-// (archived 2026-10-14) into vendor/qldemo, NOT the stale
-// _tmp/overkilldemos/qldemo-nquery snapshot the old prototype used.
-// vendor/qldemo is now this addon's own copy and the canonical one: it has
-// diverged from ql-stream-tools, which is frozen, and nothing syncs it.
+// Demo protocol parsing (player identity, teams, gametype) is in
+// vendor/qldemo.
 //
 // Multi-POV capture (engine sv_demoMultiPov 1): when the match's capture is a
 // single file recorded by the server's own connection (gamestate clientNum

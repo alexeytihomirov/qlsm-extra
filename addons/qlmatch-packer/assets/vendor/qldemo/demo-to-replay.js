@@ -41,7 +41,7 @@ import {
   isMissileImpactEvent,
   meanOfDeathWeaponSlug,
 } from "./entity-events.js?v=20260830b";
-import { parseMatchClock } from "./demo-match-clock.js?v=20260712b";
+import { gameTimeAt, parseMatchClock } from "./demo-match-clock.js?v=20260712b";
 import {
   itemFamilyKey,
   loadMapPickupTable,
@@ -144,7 +144,7 @@ function pitchFromEntity(ent) {
 // drawn along the shooter's aim direction. What the server does send is one
 // temp entity per LG hit (every 50 ms refire), and neither kind names the
 // shooter - `clientNum` is never set on them and reads back 0 whatever slot
-// fired (verified on the real game-249 pack, both POVs):
+// fired (verified on a real pack, both POVs):
 // - a hit on a player: EV_MISSILE_HIT, weapon 6 (WP_SHAFT), otherEntityNum =
 //   the victim;
 // - a hit on a wall: EV_MISSILE_MISS with weapon 0 (LG_WALL_IMPACT_WEAPON).
@@ -355,6 +355,11 @@ class StaticItemTracker {
       this.state.set(key, { wasVisible: false, missStreak: 0 });
     }
     return key;
+  }
+
+  /** The recording now looks through another player's eyes: what is out of view is not taken. */
+  forgetVisible() {
+    for (const st of this.state.values()) st.wasVisible = false;
   }
 
   markVisible(key) {
@@ -583,7 +588,7 @@ function dropEvent(action, rec, gameTimeMs, wallT) {
  * event position. Shared by both the playerState-ring and entity-event
  * pickup paths below.
  */
-function resolveExactPickupItem(canonical, x, y, z, staticItems, mapTable) {
+function resolveExactPickupItem(canonical, x, y, z, staticItems, mapTable, takenDrops) {
   // canonical is always the event's own bg_itemlist name - server-authoritative
   // and precise (distinguishes e.g. ammo_rockets from weapon_rocketlauncher,
   // item_armor_combat from item_armor_jacket). match/spawn below are used
@@ -600,6 +605,15 @@ function resolveExactPickupItem(canonical, x, y, z, staticItems, mapTable) {
   // - not map-item-resolve.js's own CLASS_MAP output, which invented
   // "item_armor_yellow" as if jacket/combat were the same item; they aren't.
   const match = staticItems.nearestFamilyMatch(canonical, x, y, z);
+  // A weapon dropped next to its own map spot: the drop that just vanished
+  // from under the player is what was taken, the map item keeps its state.
+  const distTo = (it) => Math.hypot(it.x - x, it.y - y, it.z - z);
+  const drop = takenDrops
+    .filter((d) => d.classname === canonical && distTo(d) <= PS_PICKUP_MATCH_RADIUS)
+    .sort((a, b) => distTo(a) - distTo(b))[0];
+  if (drop && (!match || distTo(drop) < distTo(match))) {
+    return { item: { classname: canonical, x: drop.x, y: drop.y, z: drop.z }, approxPos: true };
+  }
   if (match) {
     staticItems.seenPickups.add(match.key);
     return { item: { classname: canonical, x: match.x, y: match.y, z: match.z }, approxPos: false };
@@ -607,6 +621,18 @@ function resolveExactPickupItem(canonical, x, y, z, staticItems, mapTable) {
   const spawn = resolvePickupRowAt(mapTable, x, y, z, PS_PICKUP_MATCH_RADIUS);
   const item = spawn ? { classname: canonical, x: spawn.x, y: spawn.y, z: spawn.z } : { classname: canonical, x, y, z };
   return { item, approxPos: true };
+}
+
+/** Dropped items (LaunchItem() sets modelindex2 1) of a snapshot, by entity number. */
+function droppedItemsIn(snap) {
+  const drops = new Map();
+  for (const ent of snap.entities || []) {
+    if (ent.eType !== ET_ITEM || (ent.modelindex2 | 0) !== 1) continue;
+    const classname = QL91_ITEM_CLASSNAMES[ent.modelindex | 0];
+    const [x, y, z] = entityOriginAt(ent, snap.serverTime);
+    if (classname && isSaneWorldOrigin(x, y, z)) drops.set(ent.number, { classname, x, y, z });
+  }
+  return drops;
 }
 
 function buildExactPickupEvent(wallT, gameTimeMs, item, clientNum, nickname, source, approxPos) {
@@ -643,7 +669,7 @@ function collectDuelScoreUpdates(parser, clock, povClientNum, rosterClients) {
     const serverTime = cmd.serverTime ?? clock.recordingStartMs;
     updates.push({
       wallT: serverTime - clock.recordingStartMs,
-      gameTimeMs: serverTime - clock.fightStartMs,
+      gameTimeMs: gameTimeAt(clock, serverTime),
       povScore: s0,
       oppScore: s1,
       byClient: Object.fromEntries(
@@ -752,7 +778,7 @@ function impactKind(ev, weapon) {
  * the snapshots for EVENT_VALID_MSEC (300 ms) until the server frees it, and a
  * POV can lose it from view and see it again meanwhile; only its first sighting
  * is the explosion. seen: entity number -> { raw event, serverTime of the first
- * sighting }. A freed slot is not reused within a second (on the game-249 pack
+ * sighting }. A freed slot is not reused within a second (on a real pack
  * the earliest reuse is 1.3 s after the explosion, and a first event's raw value
  * is always the same), so the same entity number with the same raw event later
  * than EXPLOSION_SAME_ENTITY_MS is a new explosion.
@@ -948,12 +974,52 @@ function playerRowFromPs(ps, rosterByClient, serverTime, clientNum, lastVitals, 
 }
 
 /**
+ * Who played when, from the CS_PLAYERS changes. The configstrings at the end of
+ * a recording are not enough: a player can join from the spectators mid-match
+ * (their recording starts with somebody else's chase-cam playerState) or stop
+ * playing before the end.
+ *
+ * played: { clientNum: last row on a team } for everyone on a team at or after
+ * fromIndex. isSpectating(clientNum, snapIndex): null when unknown.
+ */
+function clientHistory(changes, fromIndex, snapCount) {
+  const byClient = new Map();
+  for (const c of changes || []) {
+    if (!byClient.has(c.clientNum)) byClient.set(c.clientNum, []);
+    byClient.get(c.clientNum).push(c);
+  }
+  const isPlaying = (row) => !!row && row.t !== TEAM_SPECTATOR;
+  const played = {};
+  for (const [clientNum, list] of byClient) {
+    list.forEach((c, i) => {
+      const until = list[i + 1]?.snapIndex ?? snapCount;
+      if (isPlaying(c.row) && until > Math.max(c.snapIndex, fromIndex)) played[clientNum] = c.row;
+    });
+  }
+  const isSpectating = (clientNum, snapIndex) => {
+    const last = (byClient.get(clientNum) || []).findLast((c) => c.snapIndex <= snapIndex);
+    return last ? !isPlaying(last.row) : null;
+  };
+  return { played, isSpectating };
+}
+
+/**
  * Convert parsed demo to canonical replay ({ meta, events }).
  * Events: match_start, positions, pickup, projectiles (sparse).
  */
 export function demoToReplay(parser, options = {}) {
   const map = normalizeMapKey(parser.mapName());
-  const rosterByClient = parser.gamestate.players;
+  const clock = parseMatchClock(parser);
+  const fightIndex = parser.snapshots.findIndex((s) => gameTimeAt(clock, s.serverTime) >= 0);
+  const history = clientHistory(
+    parser.clientChanges,
+    fightIndex < 0 ? parser.snapshots.length : fightIndex,
+    parser.snapshots.length,
+  );
+  const rosterByClient = { ...history.played, ...parser.gamestate.players };
+  const rosterRows = Object.keys(rosterByClient)
+    .map((k) => ({ clientNum: parseInt(k, 10), ...rosterByClient[k] }))
+    .filter((p) => p.n);
   // options.povClientNum wins when the caller already resolved the correct
   // live identity (e.g. match-to-replay.js via identity.js's
   // liveClientNumFromParser) - parser.gamestate.clientNum can still be a
@@ -963,7 +1029,7 @@ export function demoToReplay(parser, options = {}) {
   const mapTable = options.mapTable ?? loadMapPickupTable(map);
   const includePickups = options.includePickups !== false;
   const rosterSet = new Set(
-    parser.playerRows().map((p) => p.clientNum).filter((cn) => cn >= 0 && cn < MAX_CLIENTS),
+    rosterRows.map((p) => p.clientNum).filter((cn) => cn >= 0 && cn < MAX_CLIENTS),
   );
   // A demo recorded by a spectator (follow-cam bot, e.g. "StreamSpec") has a
   // recording connection that's in gamestate.spectators, not .players — its
@@ -974,8 +1040,7 @@ export function demoToReplay(parser, options = {}) {
   // there was chasing decode noise, not a real follow target).
   const povIsSpectator = !!(parser.gamestate.spectators && parser.gamestate.spectators[povClientNum]);
   const rosterClients = [...rosterSet];
-  const clock = parseMatchClock(parser);
-  const { recordingStartMs, fightStartMs, countdownLeadMs, durationMs } = clock;
+  const { recordingStartMs, fightStartMs, pauses, countdownLeadMs, durationMs } = clock;
   const scoreUpdates = collectDuelScoreUpdates(parser, clock, povClientNum, rosterClients);
   const events = [];
 
@@ -1029,11 +1094,18 @@ export function demoToReplay(parser, options = {}) {
   // source alongside the events[] ring.
   let psPrevExternalEvent = undefined;
 
-  for (const snap of parser.snapshots) {
+  let prevDrops = new Map();
+
+  let prevPsClientNum = null;
+
+  for (const [snapIndex, snap] of parser.snapshots.entries()) {
     const wallT = snap.serverTime - recordingStartMs;
-    const gameTimeMs = snap.serverTime - fightStartMs;
+    const gameTimeMs = gameTimeAt(clock, snap.serverTime);
     const playersByCn = new Map();
     const entNumByCn = new Map();
+    const drops = droppedItemsIn(snap);
+    const takenDrops = [...prevDrops].filter(([num]) => !drops.has(num)).map(([, d]) => d);
+    prevDrops = drops;
 
     if (gameTimeMs >= 0 && !fightItemsReady) {
       staticItems.registry.clear();
@@ -1047,9 +1119,19 @@ export function demoToReplay(parser, options = {}) {
     // when the spectator isn't chase-camming a real roster player this tick,
     // we simply have no reliable playerState-derived row to add, rather than
     // leaking the spectator's own free-fly identity in as a fake "player".
-    const psClientNum = povIsSpectator
+    const spectating = history.isSpectating(povClientNum, snapIndex) ?? povIsSpectator;
+    let psClientNum = spectating
       ? resolveFollowedClientNum(snap.playerState, rosterSet, null)
       : povClientNum;
+    // Free-flying: the playerState is the spectator's own, not a player's.
+    if (spectating && psClientNum === povClientNum) psClientNum = null;
+    if (psClientNum !== prevPsClientNum) {
+      // Another player's event ring: its old events are not new pickups.
+      psPrevEventSeq = null;
+      psPrevExternalEvent = undefined;
+      staticItems.forgetVisible();
+      prevPsClientNum = psClientNum;
+    }
 
     // Players actively firing the LG this snapshot (weapon + EF_FIRING), with
     // the aim angles needed to draw their beam - see lgBeamEndpoint() above.
@@ -1088,7 +1170,7 @@ export function demoToReplay(parser, options = {}) {
           if (evId === EV_ITEM_PICKUP || evId === EV_GLOBAL_ITEM_PICKUP) {
             const canonical = QL91_ITEM_CLASSNAMES[ent.eventParm | 0];
             if (canonical) {
-              const { item, approxPos } = resolveExactPickupItem(canonical, row.x, row.y, row.z, staticItems, mapTable);
+              const { item, approxPos } = resolveExactPickupItem(canonical, row.x, row.y, row.z, staticItems, mapTable, takenDrops);
               events.push(
                 buildExactPickupEvent(wallT, gameTimeMs, item, clientNum, row.nickname, "entity", approxPos),
               );
@@ -1262,7 +1344,7 @@ export function demoToReplay(parser, options = {}) {
           if (!canonical) continue;
           const [px, py, pz] = ps.origin || [];
           if (!Number.isFinite(px)) continue;
-          const { item, approxPos } = resolveExactPickupItem(canonical, px, py, pz, staticItems, mapTable);
+          const { item, approxPos } = resolveExactPickupItem(canonical, px, py, pz, staticItems, mapTable, takenDrops);
           events.push(
             buildExactPickupEvent(
               wallT,
@@ -1304,7 +1386,7 @@ export function demoToReplay(parser, options = {}) {
           const canonical = QL91_ITEM_CLASSNAMES[ps.externalEventParm | 0];
           const [px, py, pz] = ps.origin || [];
           if (canonical && Number.isFinite(px)) {
-            const { item, approxPos } = resolveExactPickupItem(canonical, px, py, pz, staticItems, mapTable);
+            const { item, approxPos } = resolveExactPickupItem(canonical, px, py, pz, staticItems, mapTable, takenDrops);
             events.push(
               buildExactPickupEvent(
                 wallT,
@@ -1448,18 +1530,19 @@ export function demoToReplay(parser, options = {}) {
       format: "json",
       schema: "replay-v2",
       pov_client_num: povClientNum,
-      roster: parser.playerRows().map((p) => ({
+      roster: rosterRows.map((p) => ({
         clientNum: p.clientNum,
         name: p.n,
         steam_id64: p.st || null,
       })),
       snapshot_count: parser.snapshots.length,
       match_start_server_time: fightStartMs,
+      clock_pauses: pauses,
       recording_start_server_time: recordingStartMs,
       countdown_lead_ms: countdownLeadMs,
       duration_wall_ms: durationMs,
       score_updates: scoreUpdates,
-      player_count: parser.playerRows().length,
+      player_count: rosterRows.length,
       projectile_frames: projectileEvents,
       impact_frames: impactEvents,
       beam_frames: beamEvents,

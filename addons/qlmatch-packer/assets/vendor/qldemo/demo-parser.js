@@ -69,6 +69,12 @@ export class QLDemoParser {
     this.baselines = [];
     this.serverCommands = [];
     this.lastServerTime = 0;
+    // Every value of level_start_time (13) and the pause start (669) with the
+    // serverTime it arrived at - see demo-match-clock.js's parseFightClock().
+    this.clockChanges = [];
+    // Every CS_PLAYERS change ({ snapIndex, clientNum, row }, row null = left);
+    // it applies from snapshots[snapIndex] on.
+    this.clientChanges = [];
     this.snapshotsParsed = 0;
     this.gamestateCount = 0;
     // Last reliableSequenceAcknowledge long seen at the start of any packet
@@ -100,6 +106,9 @@ export class QLDemoParser {
 
   storeConfigString(index, text) {
     this.gamestate.configstrings[index] = text;
+    if (index === 13 || index === 669) {
+      this.clockChanges.push({ serverTime: this.lastServerTime, index, text });
+    }
     const field = CS_STRING_MAP[index];
     if (field) {
       if (text.startsWith("\\")) this.gamestate.config[field] = parseServerinfoKv(text);
@@ -114,8 +123,9 @@ export class QLDemoParser {
       const clientNum = index - CS_PLAYERS;
       delete this.gamestate.players[clientNum];
       delete this.gamestate.spectators[clientNum];
-      if (!text) return;
-      const row = parseConfigKv(text);
+      const row = text ? parseConfigKv(text) : null;
+      this.clientChanges.push({ snapIndex: this.snapshots.length, clientNum, row });
+      if (!row) return;
       const dest = row.t === TEAM_SPECTATOR ? this.gamestate.spectators : this.gamestate.players;
       dest[clientNum] = row;
       if (dest === this.gamestate.players && row.n && this.livePlayerNames) {
@@ -135,6 +145,8 @@ export class QLDemoParser {
     // not linger when the next match's gamestate omits an unchanged slot.
     this.gamestate.players = {};
     this.gamestate.spectators = {};
+    this.clockChanges = [];
+    this.clientChanges = [];
     this.gamestateCount++;
     // serverCommandSequence, immediately after the SVC_GAMESTATE byte the
     // caller (parseOnePacket) already consumed. Stored (not just read) so
@@ -177,7 +189,7 @@ export class QLDemoParser {
       // captured .dm_91 mid-match "cs 0" updates). The naive
       // `rest.split(" ")` + `replace(/^"|"$/g, "")` approach used to both
       // (a) tokenize on every space INSIDE the quoted value (breaking
-      // values like sv_hostname's "Test Frontier Server #1") and (b) fail
+      // values like sv_hostname's "My Test Server #1") and (b) fail
       // to strip the closing quote whenever it wasn't the literal last
       // character of the reassembled string — the trailing wire-space
       // defeats the `"$` anchor, leaving `value" ` stored verbatim. Parse
