@@ -90,6 +90,17 @@ and works it out from its own record of each player's last full snapshot. A
 hold that has waited more than 60 server frames for its turn is dropped,
 unless it repairs a real loss. It does nothing while `sv_demoStream` is off.
 
+Without qlsm: `match_restore` and `chat_rcon` are published for any
+minqlxtended server, with install instructions, in
+[ql-server-plugins](https://github.com/alexeytihomirov/ql-server-plugins). That
+repository is generated from this one: its README and docs live in
+`public/ql-server-plugins/`, and `python export_public.py <checkout> --zips <dir>`
+copies the files and builds the release zip.
+
+`match_restore.py` moves players with upstream's `teleport()` (minqlxtended
+v1.1.1 and later) or our fork's `set_position()`; neither runtime needs a patch
+for it.
+
 `match_restore.py` needs the `restore/` package beside it. Its manifest entry
 declares `package_files` for every file under `restore/`, so downloading
 `match_restore.py` from the Repositories page fetches the whole folder with

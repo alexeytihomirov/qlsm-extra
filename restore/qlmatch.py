@@ -2,7 +2,7 @@
 # restore/codec.py canonicalize()) from a match's replay-v2 sidecar JSON.
 #
 # match_restore.py cannot parse .dm_91 itself (the demo parser is
-# JavaScript, in ql-stream-tools/live-overlay/lib/qldemo/) so this module
+# JavaScript, in the packer's vendor/qldemo/) so this module
 # only ever reads two things the packer (qlsm/addons/qlmatch-packer/assets)
 # and a *separate, not-yet-built* merge module are contracted to produce:
 #   - manifest.json inside each {match_id}_{map}...qlmatch (zip, STORE) —
@@ -10,9 +10,8 @@
 #     index/*.snaps.json (those stay untouched and unopened here).
 #   - {match_id}_{map}.replay.json.gz next to the pack — a gzipped
 #     replay-v2 JSON ({meta, events}) sidecar, produced by the packer's
-#     qlmatch-to-replay.mjs (pack.mjs spawns it after every pack; see
-#     docs/superpowers/specs/2026-08-29-qlmatch-unified-replay-feed-research.md
-#     for the merge design). Per-player inventory is folded into each
+#     qlmatch-to-replay.mjs (pack.mjs spawns it after every
+#     pack). Per-player inventory is folded into each
 #     "positions" player row (ammo/weapons/holdable, raw playerState shapes
 #     — see _extract_inventory) and meta.generator_version tracks the merge
 #     algorithm. Every inventory field is still read defensively: if the
@@ -877,10 +876,9 @@ _SNAPSHOT_MAX_AGE_MS = 2000
 # addons/qlmatch-packer/assets/maps/entities/*.json spawn tables: the
 # closest pair of spawns on any shipped map (bloodrun's two tunnel spawns)
 # is 368 units apart, comfortably above this margin. Calibrated so far only
-# against the bloodrun duel repro this fix was written for
-# (docs/superpowers/specs - qlmatch-death-respawn-fix task) plus that spawn
-# geometry; flagged to the operator as still wanting a few more real packs
-# across other maps before calling the number final.
+# against the bloodrun duel repro this fix was written for plus that spawn
+# geometry; a few more real packs across other maps are still wanted before
+# calling the number final.
 _RESPAWN_TELEPORT_MIN_DIST = 150.0
 
 

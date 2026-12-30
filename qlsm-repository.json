@@ -5,7 +5,7 @@
       "runtime": "minqlxtended",
       "label": "Chat RCON",
       "description": "Lets referees run the Referee-Allowed Commands and admins anything but the Admin-Denied Commands from chat with !rcon <command>. Takes over the stock !rcon while enabled, and every use is written to the server log.",
-      "sha256": "4446cf079ba63d9541d0864b79a8403e56cb400d777e5f9cc5d48917d8821268"
+      "sha256": "b82dc9f3e6d65771960bda391102b28aac3c7a1d933b36e11dd44bc5af4839ed"
     },
     {
       "filename": "match_restore.py",
@@ -20,16 +20,16 @@
         "restore/codec.py": "2426f2c059b3abf498edfacccc2f6bfbd80521ea4769ee65bf3c4d9aaeb3bb65",
         "restore/draft.py": "526d789ebcd2cb541bc944ec3375a601aac5657102d77e7a06e7beee9ab98f9d",
         "restore/items.py": "74c275f04c61641200dc853f3b27cfb0cb27d2122e3dfc92f43e87c406fd677d",
-        "restore/qlmatch.py": "32c765e50ffa62abe089cd9b9b97e1a17ebc3b5b8f9de22ebc67294c2f8bc1ba"
+        "restore/qlmatch.py": "2375bf80745b79d0e85d9ccb0ca5e93699452df5e9fe602bfa8f4f1e66039192"
       },
-      "sha256": "2247d2e9cf9126f9851c8202c8ff88671613375ae0670116c42fca411336c2fb"
+      "sha256": "8df2d66b0881d9deb89201ba3d504fe4ea70e2f944d7c79e913672fca7c4ee9a"
     },
     {
       "filename": "match_restore_util.py",
       "runtime": "minqlxtended",
       "label": "match_restore helper",
       "description": "Helper of match_restore.py, downloaded with it. Not a plugin.",
-      "sha256": "c9c4c700db91f20e8932a0205b9b58da4a13dafc1a24afd4d2431d477fbd0f6b"
+      "sha256": "1757c61fe888957750529c63e01f22b60b3dfb3131b7b3c23188e18c8c2b65d0"
     },
     {
       "filename": "stream_telemetry_unified.py",

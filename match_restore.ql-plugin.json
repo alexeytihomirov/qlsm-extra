@@ -8,7 +8,7 @@
   "cvars": [
     { "cvar": "qlx_matchRestoreLabEnabled", "label": "Enabled", "description": "Turns match_restore on or off.", "type": "bool", "default": true },
     { "cvar": "qlx_matchRestoreNativeClock", "label": "Native Clock", "description": "Use the engine's own match clock instead of the plugin's tracked clock.", "type": "bool", "default": false },
-    { "cvar": "qlx_matchRestoreUnfreezeDelaySec", "label": "Unfreeze Delay (s)", "description": "Seconds after an unpause before the match clock runs again, to cover the 3-2-1 unfreeze countdown.", "type": "number", "default": 4, "min": 0 }
+    { "cvar": "qlx_matchRestoreUnfreezeDelaySec", "label": "Unfreeze Delay (s)", "description": "Seconds after an unpause before the match clock runs again, to cover the unfreeze countdown. Only used on a runtime that does not report the pause itself; minqlxtended v1.1.0 and later does.", "type": "number", "default": 4, "min": 0 }
   ],
   "depends_on": ["match_restore_util.py"]
 }
